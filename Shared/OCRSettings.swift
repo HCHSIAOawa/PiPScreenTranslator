@@ -1,0 +1,163 @@
+import CoreGraphics
+import Foundation
+
+/// OCR recognition speed vs accuracy setting shared between App and Extension.
+public enum OCRRecognitionMode: String, CaseIterable, Identifiable, Sendable {
+    case fast
+    case accurate
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .fast: return "高速模式 (省電低延遲)"
+        case .accurate: return "精準模式 (適合複雜字體)"
+        }
+    }
+}
+
+/// Preset screen capture regions in Vision normalized coordinates (origin at bottom-left).
+public enum OCRROIPreset: String, CaseIterable, Identifiable, Sendable {
+    case fullScreen
+    case bottomSubtitles
+    case lowerHalf
+    case centerDialogue
+    case topBanner
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .fullScreen: return "全螢幕"
+        case .bottomSubtitles: return "下方字幕區"
+        case .lowerHalf: return "下半部畫面"
+        case .centerDialogue: return "中央對話框"
+        case .topBanner: return "上方區域"
+        case .custom: return "自訂範圍"
+        }
+    }
+
+    /// Vision normalized `regionOfInterest` rect (origin at bottom-left, values in 0...1).
+    public var normalizedRect: CGRect {
+        switch self {
+        case .fullScreen:
+            return CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
+        case .bottomSubtitles:
+            return CGRect(x: 0.04, y: 0.05, width: 0.92, height: 0.28)
+        case .lowerHalf:
+            return CGRect(x: 0.04, y: 0.04, width: 0.92, height: 0.46)
+        case .centerDialogue:
+            return CGRect(x: 0.06, y: 0.28, width: 0.88, height: 0.40)
+        case .topBanner:
+            return CGRect(x: 0.04, y: 0.66, width: 0.92, height: 0.28)
+        case .custom:
+            return CGRect(x: 0.05, y: 0.08, width: 0.90, height: 0.30)
+        }
+    }
+}
+
+/// Shared OCR configuration persisted in App Group UserDefaults so the Broadcast Extension
+/// picks up changes live without restarting screen broadcast.
+public struct OCRSettings: Equatable, Sendable {
+    public var captureInterval: TimeInterval
+    public var recognitionMode: OCRRecognitionMode
+    public var roiPreset: OCRROIPreset
+    public var customROI: CGRect
+    public var similarityThreshold: Double
+    /// BCP-47 language codes for Vision OCR (empty = automatic detection).
+    public var ocrLanguageCodes: [String]
+
+    public static let `default` = OCRSettings(
+        captureInterval: 0.8,
+        recognitionMode: .fast,
+        roiPreset: .fullScreen,
+        customROI: CGRect(x: 0.05, y: 0.08, width: 0.90, height: 0.30),
+        similarityThreshold: 0.90,
+        ocrLanguageCodes: ["en-US"]
+    )
+
+    public init(
+        captureInterval: TimeInterval,
+        recognitionMode: OCRRecognitionMode,
+        roiPreset: OCRROIPreset,
+        customROI: CGRect,
+        similarityThreshold: Double,
+        ocrLanguageCodes: [String]
+    ) {
+        self.captureInterval = captureInterval
+        self.recognitionMode = recognitionMode
+        self.roiPreset = roiPreset
+        self.customROI = customROI
+        self.similarityThreshold = similarityThreshold
+        self.ocrLanguageCodes = ocrLanguageCodes
+    }
+
+    /// Effective Vision `regionOfInterest` clamped strictly to `[0, 1] x [0, 1]`.
+    public var effectiveRegionOfInterest: CGRect {
+        let raw = (roiPreset == .custom) ? customROI : roiPreset.normalizedRect
+        let x = min(max(raw.origin.x, 0.0), 0.95)
+        let y = min(max(raw.origin.y, 0.0), 0.95)
+        let maxW = 1.0 - x
+        let maxH = 1.0 - y
+        let w = min(max(raw.size.width, 0.05), maxW)
+        let h = min(max(raw.size.height, 0.05), maxH)
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    public static func load(from defaults: UserDefaults?) -> OCRSettings {
+        guard let defaults else { return .default }
+
+        let storedInterval = defaults.double(forKey: SharedKeys.captureInterval)
+        let interval = storedInterval >= 0.3 ? min(storedInterval, 3.0) : OCRSettings.default.captureInterval
+
+        let mode = defaults.string(forKey: SharedKeys.recognitionMode)
+            .flatMap(OCRRecognitionMode.init(rawValue:)) ?? OCRSettings.default.recognitionMode
+
+        let preset = defaults.string(forKey: SharedKeys.roiPreset)
+            .flatMap(OCRROIPreset.init(rawValue:)) ?? OCRSettings.default.roiPreset
+
+        let hasCustomWidth = defaults.object(forKey: SharedKeys.customROIWidth) != nil
+        let customRect: CGRect
+        if hasCustomWidth {
+            customRect = CGRect(
+                x: defaults.double(forKey: SharedKeys.customROIX),
+                y: defaults.double(forKey: SharedKeys.customROIY),
+                width: defaults.double(forKey: SharedKeys.customROIWidth),
+                height: defaults.double(forKey: SharedKeys.customROIHeight)
+            )
+        } else {
+            customRect = OCRSettings.default.customROI
+        }
+
+        let hasThreshold = defaults.object(forKey: SharedKeys.similarityThreshold) != nil
+        let threshold = hasThreshold
+            ? min(max(defaults.double(forKey: SharedKeys.similarityThreshold), 0.50), 1.0)
+            : OCRSettings.default.similarityThreshold
+
+        let languages = defaults.stringArray(forKey: SharedKeys.ocrLanguageCodes)
+            ?? OCRSettings.default.ocrLanguageCodes
+
+        return OCRSettings(
+            captureInterval: interval,
+            recognitionMode: mode,
+            roiPreset: preset,
+            customROI: customRect,
+            similarityThreshold: threshold,
+            ocrLanguageCodes: languages
+        )
+    }
+
+    public func save(to defaults: UserDefaults?) {
+        guard let defaults else { return }
+        defaults.set(captureInterval, forKey: SharedKeys.captureInterval)
+        defaults.set(recognitionMode.rawValue, forKey: SharedKeys.recognitionMode)
+        defaults.set(roiPreset.rawValue, forKey: SharedKeys.roiPreset)
+        defaults.set(Double(customROI.origin.x), forKey: SharedKeys.customROIX)
+        defaults.set(Double(customROI.origin.y), forKey: SharedKeys.customROIY)
+        defaults.set(Double(customROI.size.width), forKey: SharedKeys.customROIWidth)
+        defaults.set(Double(customROI.size.height), forKey: SharedKeys.customROIHeight)
+        defaults.set(similarityThreshold, forKey: SharedKeys.similarityThreshold)
+        defaults.set(ocrLanguageCodes, forKey: SharedKeys.ocrLanguageCodes)
+    }
+}
