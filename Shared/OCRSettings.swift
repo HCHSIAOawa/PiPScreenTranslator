@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 /// OCR recognition speed vs accuracy setting shared between App and Extension.
-public enum OCRRecognitionMode: String, CaseIterable, Identifiable, Sendable {
+public enum OCRRecognitionMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case fast
     case accurate
 
@@ -17,7 +17,7 @@ public enum OCRRecognitionMode: String, CaseIterable, Identifiable, Sendable {
 }
 
 /// Preset screen capture regions in Vision normalized coordinates (origin at bottom-left).
-public enum OCRROIPreset: String, CaseIterable, Identifiable, Sendable {
+public enum OCRROIPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     case fullScreen
     case bottomSubtitles
     case lowerHalf
@@ -57,8 +57,8 @@ public enum OCRROIPreset: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Shared OCR configuration persisted in App Group UserDefaults so the Broadcast Extension
-/// picks up changes live without restarting screen broadcast.
+/// Shared OCR configuration persisted in App Group / standard UserDefaults and synced
+/// over loopback IPC when App Groups are unavailable.
 public struct OCRSettings: Equatable, Sendable {
     public var captureInterval: TimeInterval
     public var recognitionMode: OCRRecognitionMode
@@ -159,5 +159,46 @@ public struct OCRSettings: Equatable, Sendable {
         defaults.set(Double(customROI.size.height), forKey: SharedKeys.customROIHeight)
         defaults.set(similarityThreshold, forKey: SharedKeys.similarityThreshold)
         defaults.set(ocrLanguageCodes, forKey: SharedKeys.ocrLanguageCodes)
+    }
+}
+
+/// Wire-serializable snapshot of `OCRSettings` exchanged over loopback IPC.
+public struct OCRSettingsPayload: Codable, Sendable {
+    public let captureInterval: TimeInterval
+    public let recognitionMode: OCRRecognitionMode
+    public let roiPreset: OCRROIPreset
+    public let customROIX: Double
+    public let customROIY: Double
+    public let customROIWidth: Double
+    public let customROIHeight: Double
+    public let similarityThreshold: Double
+    public let ocrLanguageCodes: [String]
+
+    public init(from settings: OCRSettings) {
+        self.captureInterval = settings.captureInterval
+        self.recognitionMode = settings.recognitionMode
+        self.roiPreset = settings.roiPreset
+        self.customROIX = Double(settings.customROI.origin.x)
+        self.customROIY = Double(settings.customROI.origin.y)
+        self.customROIWidth = Double(settings.customROI.size.width)
+        self.customROIHeight = Double(settings.customROI.size.height)
+        self.similarityThreshold = settings.similarityThreshold
+        self.ocrLanguageCodes = settings.ocrLanguageCodes
+    }
+
+    public func toOCRSettings() -> OCRSettings {
+        OCRSettings(
+            captureInterval: min(max(captureInterval, 0.3), 3.0),
+            recognitionMode: recognitionMode,
+            roiPreset: roiPreset,
+            customROI: CGRect(
+                x: customROIX,
+                y: customROIY,
+                width: customROIWidth,
+                height: customROIHeight
+            ),
+            similarityThreshold: min(max(similarityThreshold, 0.50), 1.0),
+            ocrLanguageCodes: ocrLanguageCodes
+        )
     }
 }

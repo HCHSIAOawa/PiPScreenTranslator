@@ -57,9 +57,17 @@ struct ContentView: View {
                 pipManager: pipManager
             )
         }
+        .onAppear {
+            ipcListener.updateLiveOCRSettings(translationController.ocrSettings)
+            ipcListener.startListenerIfNeeded()
+        }
+        .onChange(of: translationController.ocrSettings) { _, newSettings in
+            ipcListener.updateLiveOCRSettings(newSettings)
+        }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
-                ipcListener.refreshFromSharedDefaults(emitOCR: false)
+                ipcListener.startListenerIfNeeded()
+                ipcListener.updateLiveOCRSettings(translationController.ocrSettings)
                 translationController.refreshLanguagePackStatus()
                 pipManager.rerenderCurrentContent()
             }
@@ -103,9 +111,9 @@ struct ContentView: View {
                 )
 
                 telemetryPill(
-                    icon: SharedConfig.isAppGroupAccessible ? "link.circle.fill" : "exclamationmark.triangle.fill",
-                    text: SharedConfig.isAppGroupAccessible ? "App Group 正常" : "App Group 異常",
-                    tint: SharedConfig.isAppGroupAccessible ? .green : .orange
+                    icon: ipcListener.isUDPListening ? "bolt.horizontal.circle.fill" : "exclamationmark.triangle.fill",
+                    text: ipcListener.isUDPListening ? "UDP :\(SharedConfig.udpPort) 就緒" : "UDP 監聽啟動中",
+                    tint: ipcListener.isUDPListening ? .green : .orange
                 )
 
                 if ipcListener.extensionMemoryMB > 0 {
@@ -119,8 +127,8 @@ struct ContentView: View {
                 Spacer(minLength: 0)
             }
 
-            if !SharedConfig.isAppGroupAccessible {
-                Text("偵測不到 App Group 容器（\(SharedConfig.appGroupID)）。若為側載安裝，請確認簽章工具已同時為 App 與 Extension 啟用相同的 App Group。")
+            if let listenerError = ipcListener.listenerErrorMessage {
+                Text("本機 UDP 監聽失敗：\(listenerError)。若系統跳出區域網路權限提示，請點選「允許」並重新開啟 App。")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
@@ -235,6 +243,8 @@ struct ContentView: View {
 
             // Step 1: Picture-in-Picture
             Button {
+                ipcListener.updateLiveOCRSettings(translationController.ocrSettings)
+                ipcListener.startListenerIfNeeded()
                 pipManager.togglePiP()
             } label: {
                 HStack(spacing: 12) {

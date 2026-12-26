@@ -2,6 +2,7 @@ import CoreMedia
 import Darwin
 import Foundation
 import ImageIO
+import Network
 import QuartzCore
 import ReplayKit
 import Vision
@@ -10,44 +11,43 @@ import Vision
 ///
 /// Strictly throttles incoming 30–60 fps video frames, runs on-device Vision OCR inside an
 /// `autoreleasepool` to stay comfortably under iOS's 50 MB extension memory limit, suppresses
-/// flickering noise via `TextSimilarity`, and forwards plain text to the Main App via
-/// App Group `UserDefaults` + Darwin Notifications.
+/// flickering noise via `TextSimilarity`, and sends OCR text directly to the Main App over
+/// localhost UDP (`127.0.0.1:54321`) using Apple's native `Network` framework — requiring
+/// zero App Group entitlements.
 final class SampleHandler: RPBroadcastSampleHandler {
     private let stateLock = NSLock()
+    private let udpSender = LocalUDPSender(host: SharedConfig.udpHost, port: SharedConfig.udpPort)
+
     private var lastProcessTime: TimeInterval = 0
-    private var lastSettingsReloadTime: TimeInterval = 0
+    private var lastSettingsSyncTime: TimeInterval = 0
     private var lastRecognizedText: String = ""
     private var isProcessingFrame: Bool = false
     private var cachedSettings: OCRSettings = .default
-
-    private var sharedDefaults: UserDefaults? {
-        SharedConfig.sharedDefaults
-    }
 
     // MARK: - Broadcast Lifecycle
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         stateLock.lock()
         lastProcessTime = 0
-        lastSettingsReloadTime = 0
+        lastSettingsSyncTime = CACurrentMediaTime()
         lastRecognizedText = ""
         isProcessingFrame = false
-        cachedSettings = OCRSettings.load(from: sharedDefaults)
+        cachedSettings = .default
         stateLock.unlock()
 
-        updateBroadcastState(active: true, message: "螢幕辨識進行中")
+        sendBroadcastState(active: true, message: "螢幕辨識進行中")
     }
 
     override func broadcastPaused() {
-        updateBroadcastState(active: false, message: "螢幕辨識已暫停")
+        sendBroadcastState(active: false, message: "螢幕辨識已暫停")
     }
 
     override func broadcastResumed() {
-        updateBroadcastState(active: true, message: "螢幕辨識已恢復")
+        sendBroadcastState(active: true, message: "螢幕辨識已恢復")
     }
 
     override func broadcastFinished() {
-        updateBroadcastState(active: false, message: "螢幕辨識已停止")
+        sendBroadcastState(active: false, message: "螢幕辨識已停止")
     }
 
     // MARK: - Frame Processing
@@ -59,12 +59,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard sampleBufferType == .video else { return }
 
         let now = CACurrentMediaTime()
+        var shouldSyncSettings = false
 
         stateLock.lock()
-        // Reload shared settings every 2 seconds so changes in Main App take effect live
-        if now - lastSettingsReloadTime > 2.0 {
-            cachedSettings = OCRSettings.load(from: sharedDefaults)
-            lastSettingsReloadTime = now
+        if now - lastSettingsSyncTime >= 2.0 {
+            lastSettingsSyncTime = now
+            shouldSyncSettings = true
         }
         let settings = cachedSettings
 
@@ -80,6 +80,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
             stateLock.lock()
             isProcessingFrame = false
             stateLock.unlock()
+        }
+
+        if shouldSyncSettings {
+            requestSettingsSync()
         }
 
         // Enforce immediate release of Vision & CoreVideo temporary buffers to keep RAM < 35 MB
@@ -131,13 +135,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         do {
             try handler.perform([request])
         } catch {
-            // Silently ignore transient frame errors; next throttled frame will retry
             return
-        }
-
-        // Record resident memory telemetry periodically for diagnostics
-        if let defaults = sharedDefaults {
-            defaults.set(currentResidentMemoryMB(), forKey: SharedKeys.extensionMemoryMB)
         }
 
         let cleanedText = recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -157,11 +155,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         guard !shouldSkip else { return }
 
-        guard let defaults = sharedDefaults else { return }
-        defaults.set(cleanedText, forKey: SharedKeys.ocrRawText)
-        defaults.set(Date().timeIntervalSince1970, forKey: SharedKeys.ocrTimestamp)
-
-        DarwinNotificationPoster.post(name: SharedConfig.ocrUpdatedNotification)
+        sendOCRText(cleanedText)
     }
 
     private func configureRequest(_ request: VNRecognizeTextRequest, settings: OCRSettings) {
@@ -206,12 +200,48 @@ final class SampleHandler: RPBroadcastSampleHandler {
         return CGImagePropertyOrientation(rawValue: attachment.uint32Value) ?? .up
     }
 
-    private func updateBroadcastState(active: Bool, message: String) {
-        guard let defaults = sharedDefaults else { return }
-        defaults.set(active, forKey: SharedKeys.broadcastActive)
-        defaults.set(message, forKey: SharedKeys.broadcastStatusMessage)
-        defaults.set(currentResidentMemoryMB(), forKey: SharedKeys.extensionMemoryMB)
-        DarwinNotificationPoster.post(name: SharedConfig.broadcastStateNotification)
+    // MARK: - Localhost UDP IPC (127.0.0.1:54321)
+
+    private func sendOCRText(_ text: String) {
+        let packet = LocalUDPPacket(
+            kind: .ocr,
+            text: text,
+            active: true,
+            statusMessage: "螢幕辨識進行中",
+            memoryMB: currentResidentMemoryMB()
+        )
+        udpSender.send(packet) { [weak self] remoteSettings in
+            self?.applyRemoteSettings(remoteSettings)
+        }
+    }
+
+    private func sendBroadcastState(active: Bool, message: String) {
+        let packet = LocalUDPPacket(
+            kind: .state,
+            active: active,
+            statusMessage: message,
+            memoryMB: currentResidentMemoryMB()
+        )
+        udpSender.send(packet) { [weak self] remoteSettings in
+            self?.applyRemoteSettings(remoteSettings)
+        }
+    }
+
+    private func requestSettingsSync() {
+        let packet = LocalUDPPacket(
+            kind: .syncSettings,
+            memoryMB: currentResidentMemoryMB()
+        )
+        udpSender.send(packet) { [weak self] remoteSettings in
+            self?.applyRemoteSettings(remoteSettings)
+        }
+    }
+
+    private func applyRemoteSettings(_ payload: OCRSettingsPayload) {
+        let updated = payload.toOCRSettings()
+        stateLock.lock()
+        cachedSettings = updated
+        stateLock.unlock()
     }
 
     /// Returns current process resident memory footprint in MiB (useful to verify < 50 MB cap).

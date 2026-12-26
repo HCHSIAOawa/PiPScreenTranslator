@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsSheetView: View {
     @EnvironmentObject private var pipManager: PiPManager
+    @EnvironmentObject private var ipcListener: IPCListener
     @EnvironmentObject private var translationController: TranslationController
     @Environment(\.dismiss) private var dismiss
 
@@ -173,22 +174,30 @@ struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Sideloading & IPC Diagnostics
+    // MARK: - Localhost UDP Diagnostics
 
     private var diagnosticsSection: some View {
         Section {
+            diagnosticRow(
+                title: "本機 UDP 通道",
+                value: "\(SharedConfig.udpHost):\(SharedConfig.udpPort)"
+            )
+            diagnosticRow(
+                title: "UDP 監聽狀態",
+                value: ipcListener.isUDPListening
+                    ? "監聽中（免 App Group 權限）"
+                    : (ipcListener.listenerErrorMessage ?? "啟動中")
+            )
+            diagnosticRow(
+                title: "累計接收封包數",
+                value: "\(ipcListener.receivedPacketCount) 筆"
+            )
             diagnosticRow(title: "主 App Bundle ID", value: Bundle.main.bundleIdentifier ?? "未知")
             diagnosticRow(title: "Extension Bundle ID", value: SharedConfig.resolveBroadcastExtensionBundleID())
-            diagnosticRow(title: "App Group ID", value: SharedConfig.appGroupID)
-            diagnosticRow(
-                title: "App Group 存取狀態",
-                value: SharedConfig.isAppGroupAccessible ? "可正常讀寫" : "無法存取（請檢查簽章與 Entitlements）"
-            )
-            diagnosticRow(title: "Darwin 通知名稱", value: SharedConfig.ocrUpdatedNotification)
         } header: {
-            Text("跨行程 IPC 與側載診斷")
+            Text("跨行程 UDP 通訊診斷")
         } footer: {
-            Text("本 App 會自動從 embedded.mobileprovision 與內嵌 PlugIns 偵測重簽後的 Bundle ID 與 App Group，方便搭配 AltStore / SideStore / LiveContainer 側載使用。")
+            Text("使用 Apple 原生 Network 框架透過裝置內部迴路 127.0.0.1:54321 UDP 傳輸，完全不依賴 App Group 權限。使用時請先啟動 PiP 子母畫面以維持背景存活，再開始螢幕錄影。")
         }
     }
 

@@ -1,11 +1,146 @@
 import Combine
 import Foundation
+import Network
 
-/// Safe, reference-counted Darwin notification bridge between the ReplayKit Broadcast Upload
-/// Extension and the Main App.
-///
-/// Using a reference type (`final class`) avoids the dangling-pointer bug caused by registering
-/// a SwiftUI value-type `View` struct as a `CFNotificationCenter` observer.
+/// Thread-safe snapshot box allowing `LocalOCRReceiver`'s UDP queue to reply with the latest
+/// `OCRSettingsPayload` synchronously without blocking on `@MainActor`.
+private final class ThreadSafeSettingsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var payload: OCRSettingsPayload
+
+    init(_ initial: OCRSettings) {
+        self.payload = OCRSettingsPayload(from: initial)
+    }
+
+    func update(_ settings: OCRSettings) {
+        lock.lock()
+        payload = OCRSettingsPayload(from: settings)
+        lock.unlock()
+    }
+
+    func snapshot() -> OCRSettingsPayload {
+        lock.lock()
+        defer { lock.unlock() }
+        return payload
+    }
+}
+
+/// Apple `Network` framework UDP listener receiving OCR packets from the Broadcast Upload
+/// Extension on localhost port `54321` — requiring zero App Group entitlements.
+final class LocalOCRReceiver: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.piptranslator.udp.listener", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var listener: NWListener?
+    private var ready: Bool = false
+
+    var isReady: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return ready
+    }
+
+    func start(
+        port rawPort: UInt16 = SharedConfig.udpPort,
+        onStateChange: @escaping @Sendable (Bool, String?) -> Void,
+        onPacket: @escaping @Sendable (LocalUDPPacket) -> LocalUDPReply
+    ) {
+        stop()
+
+        guard let port = NWEndpoint.Port(rawValue: rawPort) else {
+            onStateChange(false, "無效的 UDP 連接埠：\(rawPort)")
+            return
+        }
+
+        let params = NWParameters.udp
+        params.allowLocalEndpointReuse = true
+
+        do {
+            let newListener = try NWListener(using: params, on: port)
+
+            newListener.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready:
+                    self?.setReady(true)
+                    onStateChange(true, nil)
+                case .failed(let error):
+                    self?.setReady(false)
+                    onStateChange(false, error.localizedDescription)
+                    newListener.cancel()
+                case .cancelled:
+                    self?.setReady(false)
+                    onStateChange(false, nil)
+                default:
+                    break
+                }
+            }
+
+            newListener.newConnectionHandler = { [weak self] connection in
+                guard let self else {
+                    connection.cancel()
+                    return
+                }
+                connection.start(queue: self.queue)
+                connection.receiveMessage { data, _, _, _ in
+                    guard let data, !data.isEmpty else {
+                        connection.cancel()
+                        return
+                    }
+
+                    let packet: LocalUDPPacket?
+                    if let decoded = try? JSONDecoder().decode(LocalUDPPacket.self, from: data) {
+                        packet = decoded
+                    } else if let plainText = String(data: data, encoding: .utf8) {
+                        packet = LocalUDPPacket(kind: .ocr, text: plainText, active: true)
+                    } else {
+                        packet = nil
+                    }
+
+                    guard let packet else {
+                        connection.cancel()
+                        return
+                    }
+
+                    let reply = onPacket(packet)
+                    if let replyData = try? JSONEncoder().encode(reply) {
+                        connection.send(content: replyData, completion: .contentProcessed { _ in
+                            connection.cancel()
+                        })
+                    } else {
+                        connection.cancel()
+                    }
+                }
+            }
+
+            stateLock.lock()
+            listener = newListener
+            stateLock.unlock()
+
+            newListener.start(queue: queue)
+        } catch {
+            setReady(false)
+            onStateChange(false, error.localizedDescription)
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        let activeListener = listener
+        listener = nil
+        ready = false
+        stateLock.unlock()
+
+        activeListener?.cancel()
+    }
+
+    private func setReady(_ value: Bool) {
+        stateLock.lock()
+        ready = value
+        stateLock.unlock()
+    }
+}
+
+/// Coordinates the Main App's localhost UDP receiver (`127.0.0.1:54321`), bridging incoming
+/// OCR text into an `AsyncStream<String>` for SwiftUI's `.translationTask`.
 @MainActor
 final class IPCListener: ObservableObject {
     @Published private(set) var latestOCRText: String = ""
@@ -13,19 +148,56 @@ final class IPCListener: ObservableObject {
     @Published private(set) var isBroadcastActive: Bool = false
     @Published private(set) var broadcastStatusMessage: String = "尚未開始螢幕錄影"
     @Published private(set) var extensionMemoryMB: Double = 0
+    @Published private(set) var isUDPListening: Bool = false
+    @Published private(set) var listenerErrorMessage: String?
+    @Published private(set) var receivedPacketCount: Int = 0
 
     private var streamContinuations: [UUID: AsyncStream<String>.Continuation] = [:]
-    private var isRegistered = false
+    private let settingsBox = ThreadSafeSettingsBox(.default)
+    private let receiver = LocalOCRReceiver()
 
     init() {
-        refreshFromSharedDefaults(emitOCR: false)
-        registerDarwinObservers()
+        startListenerIfNeeded()
     }
 
     deinit {
-        let center = CFNotificationCenterGetDarwinNotifyCenter()
-        let observer = Unmanaged.passUnretained(self).toOpaque()
-        CFNotificationCenterRemoveEveryObserver(center, observer)
+        receiver.stop()
+    }
+
+    /// Updates the live OCR settings returned to the Broadcast Extension on every UDP packet.
+    func updateLiveOCRSettings(_ settings: OCRSettings) {
+        settingsBox.update(settings)
+    }
+
+    /// Starts (or restarts) the `NWListener` UDP receiver on port `54321`.
+    func startListenerIfNeeded() {
+        if receiver.isReady {
+            isUDPListening = true
+            listenerErrorMessage = nil
+            return
+        }
+
+        let box = settingsBox
+        receiver.start(
+            port: SharedConfig.udpPort,
+            onStateChange: { [weak self] listening, errorText in
+                Task { @MainActor [weak self] in
+                    self?.isUDPListening = listening
+                    if let errorText {
+                        self?.listenerErrorMessage = errorText
+                    } else if listening {
+                        self?.listenerErrorMessage = nil
+                    }
+                }
+            },
+            onPacket: { [weak self] packet in
+                let currentSettings = box.snapshot()
+                Task { @MainActor [weak self] in
+                    self?.handleIncomingPacket(packet)
+                }
+                return LocalUDPReply(ok: true, settings: currentSettings)
+            }
+        )
     }
 
     /// Creates an `AsyncStream` yielding the newest OCR strings (dropping stale intermediate
@@ -51,96 +223,33 @@ final class IPCListener: ObservableObject {
         emitToStreams(trimmed)
     }
 
-    /// Re-reads current status values from App Group `UserDefaults`.
-    func refreshFromSharedDefaults(emitOCR: Bool) {
-        guard let defaults = SharedConfig.sharedDefaults else { return }
-        isBroadcastActive = defaults.bool(forKey: SharedKeys.broadcastActive)
-        if let status = defaults.string(forKey: SharedKeys.broadcastStatusMessage), !status.isEmpty {
+    // MARK: - Private Packet Handling
+
+    private func handleIncomingPacket(_ packet: LocalUDPPacket) {
+        receivedPacketCount += 1
+
+        if let mem = packet.memoryMB, mem > 0 {
+            extensionMemoryMB = mem
+        }
+        if let active = packet.active {
+            isBroadcastActive = active
+        }
+        if let status = packet.statusMessage, !status.isEmpty {
             broadcastStatusMessage = status
         }
-        extensionMemoryMB = defaults.double(forKey: SharedKeys.extensionMemoryMB)
 
-        if let raw = defaults.string(forKey: SharedKeys.ocrRawText), !raw.isEmpty {
-            let timestamp = defaults.double(forKey: SharedKeys.ocrTimestamp)
-            if timestamp > 0 {
-                lastOCRDate = Date(timeIntervalSince1970: timestamp)
-            }
-            if emitOCR {
-                latestOCRText = raw
-                emitToStreams(raw)
-            } else if latestOCRText.isEmpty {
-                latestOCRText = raw
-            }
+        if packet.kind == .ocr, let raw = packet.text {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            latestOCRText = trimmed
+            lastOCRDate = Date(timeIntervalSince1970: packet.timestamp)
+            emitToStreams(trimmed)
         }
-    }
-
-    // MARK: - Private Darwin Notification Handling
-
-    private func registerDarwinObservers() {
-        guard !isRegistered else { return }
-        isRegistered = true
-
-        let center = CFNotificationCenterGetDarwinNotifyCenter()
-        let observer = Unmanaged.passUnretained(self).toOpaque()
-
-        CFNotificationCenterAddObserver(
-            center,
-            observer,
-            ipcOCRUpdatedCallback,
-            SharedConfig.ocrUpdatedNotification as CFString,
-            nil,
-            .deliverImmediately
-        )
-
-        CFNotificationCenterAddObserver(
-            center,
-            observer,
-            ipcBroadcastStateCallback,
-            SharedConfig.broadcastStateNotification as CFString,
-            nil,
-            .deliverImmediately
-        )
-    }
-
-    fileprivate func handleOCRNotification() {
-        refreshFromSharedDefaults(emitOCR: true)
-    }
-
-    fileprivate func handleBroadcastStateNotification() {
-        refreshFromSharedDefaults(emitOCR: false)
     }
 
     private func emitToStreams(_ text: String) {
         for continuation in streamContinuations.values {
             continuation.yield(text)
         }
-    }
-}
-
-private func ipcOCRUpdatedCallback(
-    _ center: CFNotificationCenter?,
-    _ observer: UnsafeMutableRawPointer?,
-    _ name: CFNotificationName?,
-    _ object: UnsafeRawPointer?,
-    _ userInfo: CFDictionary?
-) {
-    guard let observer else { return }
-    let listener = Unmanaged<IPCListener>.fromOpaque(observer).takeUnretainedValue()
-    Task { @MainActor in
-        listener.handleOCRNotification()
-    }
-}
-
-private func ipcBroadcastStateCallback(
-    _ center: CFNotificationCenter?,
-    _ observer: UnsafeMutableRawPointer?,
-    _ name: CFNotificationName?,
-    _ object: UnsafeRawPointer?,
-    _ userInfo: CFDictionary?
-) {
-    guard let observer else { return }
-    let listener = Unmanaged<IPCListener>.fromOpaque(observer).takeUnretainedValue()
-    Task { @MainActor in
-        listener.handleBroadcastStateNotification()
     }
 }

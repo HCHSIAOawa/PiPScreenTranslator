@@ -43,7 +43,7 @@ final class TranslationController: ObservableObject {
 
     @Published var ocrSettings: OCRSettings {
         didSet {
-            ocrSettings.save(to: SharedConfig.sharedDefaults)
+            ocrSettings.save(to: UserDefaults.standard)
         }
     }
 
@@ -75,7 +75,7 @@ final class TranslationController: ObservableObject {
         )
         self.sourceLanguage = savedSource
         self.targetLanguage = savedTarget
-        self.ocrSettings = OCRSettings.load(from: SharedConfig.sharedDefaults)
+        self.ocrSettings = OCRSettings.load(from: UserDefaults.standard)
 
         syncOCRLanguages()
         rebuildSessionConfiguration()
