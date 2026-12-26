@@ -12,6 +12,16 @@ on:
         description: "自訂主 App Bundle ID（Extension 會自動設為 <bundle_id>.BroadcastUpload）"
         required: false
         default: "com.hchsiaoawa.piptranslate"
+      runner:
+        description: "GitHub Actions macOS Runner（預設 macos-15-intel 避開 arm64 排隊）"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-15
+          - macos-26
 
 permissions:
   contents: write
@@ -19,7 +29,7 @@ permissions:
 jobs:
   build-ipa:
     name: Build iOS IPA (App + Broadcast Extension)
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
 
     steps:
       - name: Checkout repository
