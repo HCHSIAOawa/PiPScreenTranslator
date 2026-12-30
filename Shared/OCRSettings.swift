@@ -29,7 +29,7 @@ public enum OCRROIPreset: String, CaseIterable, Identifiable, Codable, Sendable 
 
     public var displayName: String {
         switch self {
-        case .fullScreen: return "全螢幕"
+        case .fullScreen: return "全畫面 (排除狀態列)"
         case .bottomSubtitles: return "下方字幕區"
         case .lowerHalf: return "下半部畫面"
         case .centerDialogue: return "中央對話框"
@@ -39,10 +39,11 @@ public enum OCRROIPreset: String, CaseIterable, Identifiable, Codable, Sendable 
     }
 
     /// Vision normalized `regionOfInterest` rect (origin at bottom-left, values in 0...1).
+    /// Top 7% (iOS status bar: clock, Dynamic Island, signal, battery) is excluded by default.
     public var normalizedRect: CGRect {
         switch self {
         case .fullScreen:
-            return CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
+            return CGRect(x: 0.0, y: 0.04, width: 1.0, height: 0.89)
         case .bottomSubtitles:
             return CGRect(x: 0.04, y: 0.05, width: 0.92, height: 0.28)
         case .lowerHalf:
@@ -50,15 +51,15 @@ public enum OCRROIPreset: String, CaseIterable, Identifiable, Codable, Sendable 
         case .centerDialogue:
             return CGRect(x: 0.06, y: 0.28, width: 0.88, height: 0.40)
         case .topBanner:
-            return CGRect(x: 0.04, y: 0.66, width: 0.92, height: 0.28)
+            return CGRect(x: 0.04, y: 0.64, width: 0.92, height: 0.28)
         case .custom:
             return CGRect(x: 0.05, y: 0.08, width: 0.90, height: 0.30)
         }
     }
 }
 
-/// Shared OCR configuration persisted in App Group / standard UserDefaults and synced
-/// over loopback IPC when App Groups are unavailable.
+/// Shared OCR configuration persisted in Main App `UserDefaults.standard` and synced
+/// live to the Broadcast Extension over localhost UDP replies.
 public struct OCRSettings: Equatable, Sendable {
     public var captureInterval: TimeInterval
     public var recognitionMode: OCRRecognitionMode
@@ -162,7 +163,7 @@ public struct OCRSettings: Equatable, Sendable {
     }
 }
 
-/// Wire-serializable snapshot of `OCRSettings` exchanged over loopback IPC.
+/// Wire-serializable snapshot of `OCRSettings` + foreground pause state exchanged over localhost UDP.
 public struct OCRSettingsPayload: Codable, Sendable {
     public let captureInterval: TimeInterval
     public let recognitionMode: OCRRecognitionMode
@@ -173,8 +174,11 @@ public struct OCRSettingsPayload: Codable, Sendable {
     public let customROIHeight: Double
     public let similarityThreshold: Double
     public let ocrLanguageCodes: [String]
+    /// When `true`, the Main App is currently in the foreground, so the Extension pauses
+    /// Vision OCR to avoid scanning and recursively translating the App's own UI.
+    public let pauseOCR: Bool
 
-    public init(from settings: OCRSettings) {
+    public init(from settings: OCRSettings, pauseOCR: Bool = false) {
         self.captureInterval = settings.captureInterval
         self.recognitionMode = settings.recognitionMode
         self.roiPreset = settings.roiPreset
@@ -184,6 +188,7 @@ public struct OCRSettingsPayload: Codable, Sendable {
         self.customROIHeight = Double(settings.customROI.size.height)
         self.similarityThreshold = settings.similarityThreshold
         self.ocrLanguageCodes = settings.ocrLanguageCodes
+        self.pauseOCR = pauseOCR
     }
 
     public func toOCRSettings() -> OCRSettings {

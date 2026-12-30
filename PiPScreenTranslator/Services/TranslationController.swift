@@ -191,7 +191,7 @@ final class TranslationController: ObservableObject {
             self.pendingAutoText = nil
             return text
         }) {
-            await translateSingle(queued, using: session, pipManager: pipManager)
+            await translateSingle(queued, using: session, ipcListener: ipcListener, pipManager: pipManager)
         }
 
         let stream = await MainActor.run { ipcListener.makeOCRStream() }
@@ -221,8 +221,14 @@ final class TranslationController: ObservableObject {
             }
 
             if Task.isCancelled { break }
-            await translateSingle(rawText, using: session, pipManager: pipManager)
+            await translateSingle(rawText, using: session, ipcListener: ipcListener, pipManager: pipManager)
         }
+    }
+
+    func clearLatestOutput() {
+        latestTranslatedText = ""
+        lastLatencyMs = 0
+        lastErrorMessage = nil
     }
 
     // MARK: - Private Helpers
@@ -230,6 +236,7 @@ final class TranslationController: ObservableObject {
     private nonisolated func translateSingle(
         _ rawText: String,
         using session: TranslationSession,
+        ipcListener: IPCListener,
         pipManager: PiPManager
     ) async {
         let start = Date()
@@ -251,6 +258,7 @@ final class TranslationController: ObservableObject {
                 self.lastLatencyMs = elapsedMs
                 self.lastErrorMessage = nil
                 self.appendHistory(original: rawText, translated: translated)
+                ipcListener.recordRenderedPiPText(translated)
                 pipManager.updateText(translated: translated, original: rawText)
                 if self.packStatus == .needsDownload {
                     self.refreshLanguagePackStatus()

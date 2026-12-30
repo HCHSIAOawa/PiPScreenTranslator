@@ -58,6 +58,7 @@ struct ContentView: View {
             )
         }
         .onAppear {
+            ipcListener.setForegroundState(true)
             ipcListener.updateLiveOCRSettings(translationController.ocrSettings)
             ipcListener.startListenerIfNeeded()
         }
@@ -65,6 +66,7 @@ struct ContentView: View {
             ipcListener.updateLiveOCRSettings(newSettings)
         }
         .onChange(of: scenePhase) { _, newPhase in
+            ipcListener.setForegroundState(newPhase == .active)
             if newPhase == .active {
                 ipcListener.startListenerIfNeeded()
                 ipcListener.updateLiveOCRSettings(translationController.ocrSettings)
@@ -106,7 +108,7 @@ struct ContentView: View {
             HStack(spacing: 10) {
                 telemetryPill(
                     icon: ipcListener.isBroadcastActive ? "record.circle.fill" : "record.circle",
-                    text: ipcListener.isBroadcastActive ? "錄影辨識中" : "未錄影",
+                    text: ipcListener.isBroadcastActive ? "錄影待命／辨識中" : "未錄影",
                     tint: ipcListener.isBroadcastActive ? .red : .secondary
                 )
 
@@ -125,6 +127,15 @@ struct ContentView: View {
                 }
 
                 Spacer(minLength: 0)
+            }
+
+            if ipcListener.isBroadcastActive && ipcListener.isMainAppInForeground {
+                Label(
+                    "本 App 位於前景時會自動暫停 OCR（防止遞迴翻譯自己）；請直接切回遊戲、影片或外語 App，子母畫面就會開始即時翻譯。",
+                    systemImage: "info.circle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.blue)
             }
 
             if let listenerError = ipcListener.listenerErrorMessage {
@@ -365,6 +376,9 @@ struct ContentView: View {
                     }
                 }
             }
+            Text("建議將 PiP 懸浮窗拖到辨識區域之外（例如選「下方字幕區」時把小窗放螢幕上方），辨識最乾淨且不遮擋原文。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .padding(16)
         .background(Color(.secondarySystemGroupedBackground))
@@ -384,32 +398,46 @@ struct ContentView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+                if !ipcListener.latestOCRText.isEmpty || !translationController.latestTranslatedText.isEmpty {
+                    Button("清空") {
+                        ipcListener.clearLatestOCR()
+                        translationController.clearLatestOutput()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("原文 (OCR)")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Text(ipcListener.latestOCRText.isEmpty ? "尚未收到螢幕文字" : ipcListener.latestOCRText)
-                    .font(.subheadline)
-                    .foregroundStyle(ipcListener.latestOCRText.isEmpty ? .tertiary : .primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(Color(.tertiarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                ScrollView {
+                    Text(ipcListener.latestOCRText.isEmpty ? "尚未收到螢幕文字" : ipcListener.latestOCRText)
+                        .font(.subheadline)
+                        .foregroundStyle(ipcListener.latestOCRText.isEmpty ? .tertiary : .primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(minHeight: 36, maxHeight: 110)
+                .padding(10)
+                .background(Color(.tertiarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("離線譯文")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Text(translationController.latestTranslatedText.isEmpty ? "等待翻譯結果..." : translationController.latestTranslatedText)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(translationController.latestTranslatedText.isEmpty ? .tertiary : .primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(Color(.tertiarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                ScrollView {
+                    Text(translationController.latestTranslatedText.isEmpty ? "等待翻譯結果..." : translationController.latestTranslatedText)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(translationController.latestTranslatedText.isEmpty ? .tertiary : .primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(minHeight: 36, maxHeight: 110)
+                .padding(10)
+                .background(Color(.tertiarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             // Local simulation test bar (lets user verify offline translation + PiP immediately)

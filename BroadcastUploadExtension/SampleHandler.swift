@@ -10,28 +10,33 @@ import Vision
 /// ReplayKit Broadcast Upload Extension entry point.
 ///
 /// Strictly throttles incoming 30–60 fps video frames, runs on-device Vision OCR inside an
-/// `autoreleasepool` to stay comfortably under iOS's 50 MB extension memory limit, suppresses
-/// flickering noise via `TextSimilarity`, and sends OCR text directly to the Main App over
-/// localhost UDP (`127.0.0.1:54321`) using Apple's native `Network` framework — requiring
-/// zero App Group entitlements.
+/// `autoreleasepool` to stay comfortably under iOS's 50 MB extension memory limit, pauses
+/// automatically while the Main App is in the foreground (preventing recursive self-OCR),
+/// suppresses status-bar noise & flicker, and sends OCR text over localhost UDP (`127.0.0.1:54321`).
 final class SampleHandler: RPBroadcastSampleHandler {
     private let stateLock = NSLock()
     private let udpSender = LocalUDPSender(host: SharedConfig.udpHost, port: SharedConfig.udpPort)
 
     private var lastProcessTime: TimeInterval = 0
     private var lastSettingsSyncTime: TimeInterval = 0
+    private var lastPausedSignalTime: TimeInterval = 0
     private var lastRecognizedText: String = ""
     private var isProcessingFrame: Bool = false
+    private var isPausedByMainApp: Bool = false
     private var cachedSettings: OCRSettings = .default
 
     // MARK: - Broadcast Lifecycle
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        let now = CACurrentMediaTime()
         stateLock.lock()
         lastProcessTime = 0
-        lastSettingsSyncTime = CACurrentMediaTime()
+        lastSettingsSyncTime = now
+        lastPausedSignalTime = now
         lastRecognizedText = ""
         isProcessingFrame = false
+        // Pause briefly until the first UDP reply confirms whether the user has left the Main App
+        isPausedByMainApp = true
         cachedSettings = .default
         stateLock.unlock()
 
@@ -60,16 +65,36 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let now = CACurrentMediaTime()
         var shouldSyncSettings = false
+        var paused = false
 
         stateLock.lock()
-        if now - lastSettingsSyncTime >= 2.0 {
+        // Auto-release pause if Main App stopped replying for > 3.5s
+        if isPausedByMainApp && (now - lastPausedSignalTime) > 3.5 {
+            isPausedByMainApp = false
+        }
+        paused = isPausedByMainApp
+
+        // Poll settings faster (0.7s) while paused so switching out of Main App resumes immediately
+        let syncInterval: TimeInterval = paused ? 0.7 : 2.0
+        if now - lastSettingsSyncTime >= syncInterval {
             lastSettingsSyncTime = now
             shouldSyncSettings = true
         }
-        let settings = cachedSettings
 
+        if paused {
+            stateLock.unlock()
+            if shouldSyncSettings {
+                requestSettingsSync()
+            }
+            return
+        }
+
+        let settings = cachedSettings
         guard !isProcessingFrame, (now - lastProcessTime) >= settings.captureInterval else {
             stateLock.unlock()
+            if shouldSyncSettings {
+                requestSettingsSync()
+            }
             return
         }
         isProcessingFrame = true
@@ -96,6 +121,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func performOCR(on sampleBuffer: CMSampleBuffer, settings: OCRSettings) {
         let orientation = imageOrientation(from: sampleBuffer)
+        let excludeStatusBar = (settings.roiPreset == .fullScreen)
 
         var recognizedText = ""
         let request = VNRecognizeTextRequest { req, _ in
@@ -115,13 +141,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
 
             let lines = sorted.compactMap { observation -> String? in
+                // Extra safeguard: drop top status-bar region (clock/battery/Dynamic Island)
+                if excludeStatusBar && observation.boundingBox.midY > 0.935 {
+                    return nil
+                }
                 guard let candidate = observation.topCandidates(1).first,
-                      candidate.confidence >= 0.3
+                      candidate.confidence >= 0.45
                 else { return nil }
                 let trimmed = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
                 return trimmed.isEmpty ? nil : trimmed
             }
-            recognizedText = lines.joined(separator: "\n")
+
+            recognizedText = OCRTextFilter.filterRecognizedLines(lines)
         }
 
         configureRequest(request, settings: settings)
@@ -239,8 +270,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func applyRemoteSettings(_ payload: OCRSettingsPayload) {
         let updated = payload.toOCRSettings()
+        let now = CACurrentMediaTime()
         stateLock.lock()
         cachedSettings = updated
+        isPausedByMainApp = payload.pauseOCR
+        if payload.pauseOCR {
+            lastPausedSignalTime = now
+            // Reset last recognized text while paused in Main App so switching back
+            // to the target game/app translates the very first frame immediately.
+            lastRecognizedText = ""
+        }
         stateLock.unlock()
     }
 

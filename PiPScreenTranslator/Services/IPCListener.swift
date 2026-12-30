@@ -3,25 +3,33 @@ import Foundation
 import Network
 
 /// Thread-safe snapshot box allowing `LocalOCRReceiver`'s UDP queue to reply with the latest
-/// `OCRSettingsPayload` synchronously without blocking on `@MainActor`.
+/// `OCRSettingsPayload` (including foreground pause state) synchronously without blocking `@MainActor`.
 private final class ThreadSafeSettingsBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var payload: OCRSettingsPayload
+    private var settings: OCRSettings
+    private var pauseOCR: Bool
 
-    init(_ initial: OCRSettings) {
-        self.payload = OCRSettingsPayload(from: initial)
+    init(_ initial: OCRSettings, pauseOCR: Bool) {
+        self.settings = initial
+        self.pauseOCR = pauseOCR
     }
 
-    func update(_ settings: OCRSettings) {
+    func updateSettings(_ newSettings: OCRSettings) {
         lock.lock()
-        payload = OCRSettingsPayload(from: settings)
+        settings = newSettings
+        lock.unlock()
+    }
+
+    func updatePauseOCR(_ shouldPause: Bool) {
+        lock.lock()
+        pauseOCR = shouldPause
         lock.unlock()
     }
 
     func snapshot() -> OCRSettingsPayload {
         lock.lock()
         defer { lock.unlock() }
-        return payload
+        return OCRSettingsPayload(from: settings, pauseOCR: pauseOCR)
     }
 }
 
@@ -141,6 +149,9 @@ final class LocalOCRReceiver: @unchecked Sendable {
 
 /// Coordinates the Main App's localhost UDP receiver (`127.0.0.1:54321`), bridging incoming
 /// OCR text into an `AsyncStream<String>` for SwiftUI's `.translationTask`.
+///
+/// Automatically pauses incoming OCR packets while the Main App is in the foreground and
+/// strips any PiP self-echo lines so the app never recursively translates itself.
 @MainActor
 final class IPCListener: ObservableObject {
     @Published private(set) var latestOCRText: String = ""
@@ -151,10 +162,17 @@ final class IPCListener: ObservableObject {
     @Published private(set) var isUDPListening: Bool = false
     @Published private(set) var listenerErrorMessage: String?
     @Published private(set) var receivedPacketCount: Int = 0
+    @Published private(set) var isMainAppInForeground: Bool = true
 
     private var streamContinuations: [UUID: AsyncStream<String>.Continuation] = [:]
-    private let settingsBox = ThreadSafeSettingsBox(.default)
+    private let settingsBox = ThreadSafeSettingsBox(.default, pauseOCR: true)
     private let receiver = LocalOCRReceiver()
+
+    private var recentPiPOutputs: [String] = [
+        "等待螢幕翻譯內容...",
+        "翻譯失敗"
+    ]
+    private var lastFilteredOCRText: String = ""
 
     init() {
         startListenerIfNeeded()
@@ -164,9 +182,37 @@ final class IPCListener: ObservableObject {
         receiver.stop()
     }
 
+    /// Updates foreground state so the Extension automatically pauses OCR while the user is
+    /// viewing the Main App's own UI, preventing recursive self-translation loops.
+    func setForegroundState(_ inForeground: Bool) {
+        isMainAppInForeground = inForeground
+        settingsBox.updatePauseOCR(inForeground)
+        if !inForeground {
+            // Reset dedup memory when leaving Main App so the first screen in target app translates cleanly
+            lastFilteredOCRText = ""
+        }
+    }
+
     /// Updates the live OCR settings returned to the Broadcast Extension on every UDP packet.
     func updateLiveOCRSettings(_ settings: OCRSettings) {
-        settingsBox.update(settings)
+        settingsBox.updateSettings(settings)
+    }
+
+    /// Records text currently rendered inside the PiP subtitle window so any accidental
+    /// re-capture of the floating PiP bar is stripped before translation.
+    func recordRenderedPiPText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        recentPiPOutputs.insert(trimmed, at: 0)
+        if recentPiPOutputs.count > 6 {
+            recentPiPOutputs.removeLast(recentPiPOutputs.count - 6)
+        }
+    }
+
+    /// Clears the displayed OCR preview text.
+    func clearLatestOCR() {
+        latestOCRText = ""
+        lastFilteredOCRText = ""
     }
 
     /// Starts (or restarts) the `NWListener` UDP receiver on port `54321`.
@@ -238,12 +284,27 @@ final class IPCListener: ObservableObject {
             broadcastStatusMessage = status
         }
 
+        // Never translate OCR packets captured while the user is looking at our own Main App
+        guard !isMainAppInForeground else { return }
+
         if packet.kind == .ocr, let raw = packet.text {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-            latestOCRText = trimmed
+            let cleaned = OCRTextFilter.stripSelfEcho(
+                from: raw,
+                recentPiPOutputs: recentPiPOutputs
+            )
+            guard !cleaned.isEmpty else { return }
+
+            let threshold = settingsBox.snapshot().similarityThreshold
+            if !lastFilteredOCRText.isEmpty,
+               TextSimilarity.isSimilar(cleaned, lastFilteredOCRText, threshold: threshold)
+            {
+                return
+            }
+
+            lastFilteredOCRText = cleaned
+            latestOCRText = cleaned
             lastOCRDate = Date(timeIntervalSince1970: packet.timestamp)
-            emitToStreams(trimmed)
+            emitToStreams(cleaned)
         }
     }
 

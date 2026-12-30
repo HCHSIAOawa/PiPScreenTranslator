@@ -40,10 +40,15 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks
 
-      - name: Install XcodeGen
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: brew install xcodegen
+      - name: Install XcodeGen (prebuilt universal binary)
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o /tmp/xcodegen.zip
+          unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen
+          XCODEGEN_BIN=$(find /tmp/xcodegen -name xcodegen -type f | head -n 1)
+          test -n "${XCODEGEN_BIN}"
+          chmod +x "${XCODEGEN_BIN}"
+          echo "$(dirname "${XCODEGEN_BIN}")" >> "$GITHUB_PATH"
 
       - name: Generate Xcode project
         run: xcodegen generate
