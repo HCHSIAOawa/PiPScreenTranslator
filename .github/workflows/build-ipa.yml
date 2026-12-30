@@ -13,15 +13,15 @@ on:
         required: false
         default: "com.hchsiaoawa.piptranslate"
       runner:
-        description: "GitHub Actions macOS Runner（預設 macos-15-intel 避開 arm64 排隊）"
+        description: "GitHub Actions macOS Runner（預設 macos-26-intel 內建 Xcode 26 SDK 支援原生 Liquid Glass）"
         required: false
-        default: "macos-15-intel"
+        default: "macos-26-intel"
         type: choice
         options:
-          - macos-15-intel
           - macos-26-intel
-          - macos-15
+          - xcode-27
           - macos-26
+          - macos-15-intel
 
 permissions:
   contents: write
@@ -29,7 +29,7 @@ permissions:
 jobs:
   build-ipa:
     name: Build iOS IPA (App + Broadcast Extension)
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
 
     steps:
       - name: Checkout repository

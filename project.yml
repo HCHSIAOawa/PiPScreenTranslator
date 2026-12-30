@@ -3,14 +3,14 @@ options:
   bundleIdPrefix: com.hchsiaoawa
   deploymentTarget:
     iOS: "18.0"
-  xcodeVersion: "16.0"
+  xcodeVersion: "26.0"
   generateEmptyDirectories: false
 
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.1.1"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "4"
     DEVELOPMENT_LANGUAGE: zh-Hant
     TARGETED_DEVICE_FAMILY: "1,2"
     APP_BUNDLE_IDENTIFIER: com.hchsiaoawa.piptranslate

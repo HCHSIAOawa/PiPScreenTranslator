@@ -163,6 +163,7 @@ final class IPCListener: ObservableObject {
     @Published private(set) var listenerErrorMessage: String?
     @Published private(set) var receivedPacketCount: Int = 0
     @Published private(set) var isMainAppInForeground: Bool = true
+    @Published private(set) var isScreenModeActive: Bool = true
 
     private var streamContinuations: [UUID: AsyncStream<String>.Continuation] = [:]
     private let settingsBox = ThreadSafeSettingsBox(.default, pauseOCR: true)
@@ -170,6 +171,7 @@ final class IPCListener: ObservableObject {
 
     private var recentPiPOutputs: [String] = [
         "等待螢幕翻譯內容...",
+        "等待語音辨識內容...",
         "翻譯失敗"
     ]
     private var lastFilteredOCRText: String = ""
@@ -186,11 +188,24 @@ final class IPCListener: ObservableObject {
     /// viewing the Main App's own UI, preventing recursive self-translation loops.
     func setForegroundState(_ inForeground: Bool) {
         isMainAppInForeground = inForeground
-        settingsBox.updatePauseOCR(inForeground)
-        if !inForeground {
+        syncEffectivePauseFlag()
+        if !inForeground && isScreenModeActive {
             // Reset dedup memory when leaving Main App so the first screen in target app translates cleanly
             lastFilteredOCRText = ""
         }
+    }
+
+    /// Enables or mutes Screen OCR ingestion when toggling between Screen Mode and Voice Mode.
+    func setScreenModeActive(_ active: Bool) {
+        isScreenModeActive = active
+        syncEffectivePauseFlag()
+        if active {
+            lastFilteredOCRText = ""
+        }
+    }
+
+    private func syncEffectivePauseFlag() {
+        settingsBox.updatePauseOCR(isMainAppInForeground || !isScreenModeActive)
     }
 
     /// Updates the live OCR settings returned to the Broadcast Extension on every UDP packet.
@@ -246,8 +261,8 @@ final class IPCListener: ObservableObject {
         )
     }
 
-    /// Creates an `AsyncStream` yielding the newest OCR strings (dropping stale intermediate
-    /// frames if OCR outpaces translation via `.bufferingNewest(1)`).
+    /// Creates an `AsyncStream` yielding the newest OCR or Voice strings (dropping stale
+    /// intermediate updates if input outpaces translation via `.bufferingNewest(1)`).
     func makeOCRStream() -> AsyncStream<String> {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
@@ -260,7 +275,16 @@ final class IPCListener: ObservableObject {
         }
     }
 
-    /// Feeds a manual test string through the exact same translation pipeline as live OCR.
+    /// Feeds a recognized speech segment (Voice Mode) into the offline translation pipeline.
+    func submitVoiceText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        latestOCRText = trimmed
+        lastOCRDate = Date()
+        emitToStreams(trimmed)
+    }
+
+    /// Feeds a manual test string through the exact same translation pipeline as live input.
     func submitManualText(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -284,8 +308,8 @@ final class IPCListener: ObservableObject {
             broadcastStatusMessage = status
         }
 
-        // Never translate OCR packets captured while the user is looking at our own Main App
-        guard !isMainAppInForeground else { return }
+        // Ignore Screen OCR packets whenever in Voice Mode or viewing our own Main App
+        guard isScreenModeActive, !isMainAppInForeground else { return }
 
         if packet.kind == .ocr, let raw = packet.text {
             let cleaned = OCRTextFilter.stripSelfEcho(

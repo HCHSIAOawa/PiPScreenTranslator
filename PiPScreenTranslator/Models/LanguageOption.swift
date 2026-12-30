@@ -18,6 +18,16 @@ struct LanguageOption: Identifiable, Hashable, Sendable {
         return Locale.Language(identifier: localeIdentifier)
     }
 
+    /// Concrete BCP-47 locale identifier used by `SFSpeechRecognizer` in Voice Mode.
+    var speechLocaleIdentifier: String {
+        switch id {
+        case "zh-Hant": return "zh-TW"
+        case "zh-Hans": return "zh-CN"
+        case "auto": return "en-US"
+        default: return ocrLanguageCodes.first ?? "en-US"
+        }
+    }
+
     static let auto = LanguageOption(
         id: "auto",
         displayName: "自動偵測",

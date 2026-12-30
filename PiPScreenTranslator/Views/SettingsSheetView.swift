@@ -1,29 +1,71 @@
 import SwiftUI
 
 struct SettingsSheetView: View {
+    var activeMode: TranslationInputMode = .screen
+
     @EnvironmentObject private var pipManager: PiPManager
     @EnvironmentObject private var ipcListener: IPCListener
     @EnvironmentObject private var translationController: TranslationController
+    @EnvironmentObject private var speechManager: SpeechRecognitionManager
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
+                voiceSettingsSection
                 ocrPerformanceSection
                 roiSection
                 pipAppearanceSection
                 diagnosticsSection
             }
+            .scrollContentBackground(.hidden)
+            .background(LiquidGlassBackdrop(mode: activeMode))
             .navigationTitle("翻譯與辨識設定")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") {
+                    Button {
                         dismiss()
+                    } label: {
+                        Text("完成")
+                            .fontWeight(.semibold)
                     }
-                    .fontWeight(.semibold)
                 }
             }
+        }
+    }
+
+    // MARK: - Voice Recognition Settings
+
+    private var voiceSettingsSection: some View {
+        Section {
+            Toggle("優先使用本機離線語音模型", isOn: $speechManager.preferOnDeviceOnly)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("停頓自動送出翻譯")
+                    Spacer()
+                    Text(String(format: "%.1f 秒", speechManager.silenceCommitSeconds))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Slider(value: $speechManager.silenceCommitSeconds, in: 0.4...2.5, step: 0.1)
+            }
+
+            let localeID = translationController.sourceLanguage.speechLocaleIdentifier
+            let offlineSupported = speechManager.supportsOfflineSpeech(for: localeID)
+            HStack {
+                Text("目前語系離線語音狀態 (\(localeID))")
+                    .font(.subheadline)
+                Spacer()
+                Text(offlineSupported ? "本機離線支援" : "系統預設模式")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(offlineSupported ? .green : .secondary)
+            }
+        } header: {
+            Text("語音辨識模式 (Speech)")
+        } footer: {
+            Text("語音辨識與螢幕辨識完全分開運作。系統每 45 秒會無縫自動續接辨識工作，突破 iOS 單次 1 分鐘限制。")
         }
     }
 
@@ -88,7 +130,7 @@ struct SettingsSheetView: View {
                 )
             }
         } header: {
-            Text("Vision OCR 辨識引擎")
+            Text("螢幕辨識引擎 (Vision OCR)")
         } footer: {
             Text("日文／韓文／中文會自動切換至精準模型以確保字元辨識正確。相似度高於門檻的微幅雜訊將自動忽略，避免子母畫面閃爍。")
         }
@@ -111,7 +153,6 @@ struct SettingsSheetView: View {
                 }
             }
 
-            // Visual preview of the normalized Vision ROI rect
             roiPreviewDiagram(rect: translationController.ocrSettings.effectiveRegionOfInterest)
 
             if translationController.ocrSettings.roiPreset == .custom {
@@ -137,7 +178,7 @@ struct SettingsSheetView: View {
                 )
             }
         } header: {
-            Text("辨識畫面區域 (ROI)")
+            Text("螢幕辨識區域 (ROI)")
         } footer: {
             Text("只掃描字幕或對話框區域可減少背景干擾、加快辨識並降低擴充功能記憶體用量。")
         }
@@ -197,7 +238,7 @@ struct SettingsSheetView: View {
         } header: {
             Text("跨行程 UDP 通訊診斷")
         } footer: {
-            Text("使用 Apple 原生 Network 框架透過裝置內部迴路 127.0.0.1:54321 UDP 傳輸，完全不依賴 App Group 權限。使用時請先啟動 PiP 子母畫面以維持背景存活，再開始螢幕錄影。")
+            Text("螢幕辨識模式透過裝置內部 127.0.0.1:54321 UDP 傳輸，完全不依賴 App Group 權限；語音辨識模式則直接在主 App 內離線運算。")
         }
     }
 
@@ -233,11 +274,11 @@ struct SettingsSheetView: View {
             Spacer()
             GeometryReader { geo in
                 ZStack(alignment: .topLeading) {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color(.systemGray5))
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(.thinMaterial)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(Color.secondary.opacity(0.4), lineWidth: 1.5)
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.32), lineWidth: 1.5)
                         )
 
                     // Convert Vision bottom-left origin to SwiftUI top-left origin
@@ -246,17 +287,17 @@ struct SettingsSheetView: View {
                     let boxX = geo.size.width * rect.minX
                     let boxY = geo.size.height * (1.0 - rect.maxY)
 
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.28))
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.30))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(Color.accentColor, lineWidth: 2)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.accentColor, lineWidth: 2)
                         )
                         .frame(width: boxW, height: boxH)
                         .offset(x: boxX, y: boxY)
                 }
             }
-            .frame(width: 96, height: 180)
+            .frame(width: 98, height: 184)
             Spacer()
         }
         .padding(.vertical, 6)

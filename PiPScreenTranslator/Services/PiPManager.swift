@@ -106,11 +106,8 @@ final class PiPManager: NSObject, ObservableObject {
     // MARK: - Setup
 
     private func setupAudioSession() {
-        let session = AVAudioSession.sharedInstance()
         do {
-            // `.mixWithOthers` ensures PiP never interrupts background game audio or music
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
+            try AudioSessionCoordinator.ensurePiPAudioSession()
         } catch {
             lastErrorMessage = "音訊設定失敗：\(error.localizedDescription)"
         }
