@@ -174,11 +174,15 @@ public struct OCRSettingsPayload: Codable, Sendable {
     public let customROIHeight: Double
     public let similarityThreshold: Double
     public let ocrLanguageCodes: [String]
-    /// When `true`, the Main App is currently in the foreground, so the Extension pauses
-    /// Vision OCR to avoid scanning and recursively translating the App's own UI.
+    /// When `true`, the Main App is currently in the foreground (or in another mode), so the
+    /// Extension pauses Vision OCR to avoid scanning the App's own UI or wasting RAM.
     public let pauseOCR: Bool
+    /// When `true`, the user is in Media Audio Mode (影片語音模式), so the Extension captures
+    /// internal ReplayKit `.audioApp` PCM audio (works even when muted) and streams 16 kHz mono
+    /// PCM over localhost UDP port 54322 to the Main App.
+    public let streamAppAudio: Bool
 
-    public init(from settings: OCRSettings, pauseOCR: Bool = false) {
+    public init(from settings: OCRSettings, pauseOCR: Bool = false, streamAppAudio: Bool = false) {
         self.captureInterval = settings.captureInterval
         self.recognitionMode = settings.recognitionMode
         self.roiPreset = settings.roiPreset
@@ -189,6 +193,7 @@ public struct OCRSettingsPayload: Codable, Sendable {
         self.similarityThreshold = settings.similarityThreshold
         self.ocrLanguageCodes = settings.ocrLanguageCodes
         self.pauseOCR = pauseOCR
+        self.streamAppAudio = streamAppAudio
     }
 
     public func toOCRSettings() -> OCRSettings {

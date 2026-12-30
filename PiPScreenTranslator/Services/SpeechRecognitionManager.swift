@@ -3,22 +3,35 @@ import Combine
 import Foundation
 import Speech
 
-/// On-device continuous speech recognition manager (`AVAudioEngine` + `SFSpeechRecognizer`)
-/// for the dedicated Voice Recognition Mode.
-///
-/// Features:
-/// - Prefers Apple's on-device offline speech recognition (`requiresOnDeviceRecognition = true`)
-/// - Streams live partial transcripts & debounced sentence commits to the translation pipeline
-/// - Automatically rotates recognition tasks every 45 seconds to bypass Apple's 1-minute task cap
-/// - Publishes normalized microphone audio level (0...1) for live Liquid Glass waveform animation
+/// Distinguishes the two completely independent voice capture sources:
+/// - `.mediaAudio`: Internal app/video digital audio via ReplayKit `.audioApp` -> UDP `:54322`
+///   (works even when iPhone is muted / 0% volume; NEVER opens microphone).
+/// - `.microphone`: Real ambient / spoken voice via iPhone microphone (`AVAudioEngine`).
+enum SpeechInputSource: Equatable, Sendable {
+    case none
+    case mediaAudio
+    case microphone
+}
+
+/// On-device continuous speech recognition manager supporting BOTH:
+/// 1. **Muted Video / App Audio Mode (`.mediaAudio`)**: receives 16 kHz mono PCM packets from
+///    `LocalAudioReceiver` (`127.0.0.1:54322`) and feeds `SFSpeechAudioBufferRecognitionRequest`
+///    with lazy task start/resume during video pauses and 45-second seamless rotation.
+/// 2. **Real Microphone Mode (`.microphone`)**: captures live external voice via `AVAudioEngine`.
 @MainActor
 final class SpeechRecognitionManager: ObservableObject {
-    @Published private(set) var isListening: Bool = false
+    @Published private(set) var activeSource: SpeechInputSource = .none
     @Published private(set) var liveTranscript: String = ""
     @Published private(set) var audioLevel: Float = 0.0
     @Published private(set) var isUsingOnDeviceModel: Bool = false
-    @Published private(set) var statusMessage: String = "點一下就能開始聽語音翻譯"
+    @Published private(set) var isAudioUDPListening: Bool = false
+    @Published private(set) var isReceivingMediaAudioPackets: Bool = false
+    @Published private(set) var statusMessage: String = "準備就緒"
     @Published private(set) var errorMessage: String?
+
+    var isListening: Bool { activeSource != .none }
+    var isListeningToMediaAudio: Bool { activeSource == .mediaAudio }
+    var isListeningToMicrophone: Bool { activeSource == .microphone }
 
     @Published var preferOnDeviceOnly: Bool {
         didSet {
@@ -33,6 +46,8 @@ final class SpeechRecognitionManager: ObservableObject {
     }
 
     private let audioEngine = AVAudioEngine()
+    private let localAudioReceiver = LocalAudioReceiver()
+
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -42,6 +57,7 @@ final class SpeechRecognitionManager: ObservableObject {
 
     private var sessionRotationTimer: Timer?
     private var silenceCommitTimer: Timer?
+    private var mediaSilenceDecayTimer: Timer?
     private var lastSubmittedText: String = ""
     private var lastLiveSubmitTime: Date = .distantPast
     private var isRestartingSession: Bool = false
@@ -72,7 +88,7 @@ final class SpeechRecognitionManager: ObservableObject {
             else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if type == .began, self.isListening {
+                if type == .began, self.activeSource == .microphone {
                     self.stopListening()
                     self.statusMessage = "有來電或其他音訊插播，已先暫停收音"
                 }
@@ -86,32 +102,98 @@ final class SpeechRecognitionManager: ObservableObject {
         }
         sessionRotationTimer?.invalidate()
         silenceCommitTimer?.invalidate()
+        mediaSilenceDecayTimer?.invalidate()
+        localAudioReceiver.stop()
     }
 
-    // MARK: - Public Controls
+    // MARK: - Mode A: Muted Video / App Internal Audio (ReplayKit .audioApp -> UDP :54322)
 
-    func toggleListening(
+    /// Starts listening for internal app/video audio streamed from the Broadcast Upload Extension.
+    /// Does NOT request or open the device microphone and works even when volume is 0% / muted.
+    @discardableResult
+    func startMediaAudioListening(
         localeIdentifier: String,
         onRecognized: @escaping (String) -> Void
-    ) {
-        if isListening {
-            stopListening()
-        } else {
-            Task {
-                await startListening(localeIdentifier: localeIdentifier, onRecognized: onRecognized)
-            }
+    ) async -> Bool {
+        // Already running in mediaAudio mode for the same locale -> just update callback
+        if activeSource == .mediaAudio, activeLocaleIdentifier == localeIdentifier {
+            onRecognizedSegment = onRecognized
+            return true
         }
-    }
 
-    func startListening(
-        localeIdentifier: String,
-        onRecognized: @escaping (String) -> Void
-    ) async {
+        stopListening()
         errorMessage = nil
         activeLocaleIdentifier = localeIdentifier
         onRecognizedSegment = onRecognized
 
-        // 1. Request Speech Recognition permission
+        // Only Speech Recognition permission is needed (NO microphone!)
+        let speechStatus = await requestSpeechAuthorization()
+        guard speechStatus == .authorized else {
+            errorMessage = "請先到手機「設定 → 隱私權與安全性 → 語音辨識」允許權限。"
+            statusMessage = "需要語音辨識權限"
+            return false
+        }
+
+        let locale = Locale(identifier: localeIdentifier)
+        guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
+            errorMessage = "目前無法辨識這個語言，請確認手機「設定 → 一般 → 鍵盤 → 啟用聽寫」已開啟。"
+            statusMessage = "目前無法辨識此語言"
+            return false
+        }
+        speechRecognizer = recognizer
+
+        // Keep pure .playback + .mixWithOthers so PiP stays alive without ducking video audio
+        try? AudioSessionCoordinator.setMicrophoneActive(false)
+
+        isUsingOnDeviceModel = preferOnDeviceOnly && recognizer.supportsOnDeviceRecognition
+        activeSource = .mediaAudio
+        statusMessage = "等待畫面裡的影片聲音..."
+
+        localAudioReceiver.start(
+            port: SharedConfig.audioUDPPort,
+            onStateChange: { [weak self] listening, errorText in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isAudioUDPListening = listening
+                    if let errorText, self.activeSource == .mediaAudio {
+                        self.errorMessage = "影片聲音通道異常：\(errorText)"
+                    }
+                }
+            },
+            onAudioBuffer: { [weak self] pcmBuffer, rmsLevel in
+                Task { @MainActor [weak self] in
+                    self?.handleIncomingMediaAudioBuffer(pcmBuffer, level: rmsLevel)
+                }
+            }
+        )
+
+        return true
+    }
+
+    // MARK: - Mode B: Real Microphone Capture (AVAudioEngine)
+
+    func toggleMicrophoneListening(
+        localeIdentifier: String,
+        onRecognized: @escaping (String) -> Void
+    ) {
+        if activeSource == .microphone {
+            stopListening()
+        } else {
+            Task {
+                await startMicrophoneListening(localeIdentifier: localeIdentifier, onRecognized: onRecognized)
+            }
+        }
+    }
+
+    func startMicrophoneListening(
+        localeIdentifier: String,
+        onRecognized: @escaping (String) -> Void
+    ) async {
+        stopListening()
+        errorMessage = nil
+        activeLocaleIdentifier = localeIdentifier
+        onRecognizedSegment = onRecognized
+
         let speechStatus = await requestSpeechAuthorization()
         guard speechStatus == .authorized else {
             errorMessage = "請先到手機「設定 → 隱私權與安全性 → 語音辨識」允許權限。"
@@ -119,7 +201,6 @@ final class SpeechRecognitionManager: ObservableObject {
             return
         }
 
-        // 2. Request Microphone permission
         let micGranted = await AVAudioApplication.requestRecordPermission()
         guard micGranted else {
             errorMessage = "請先到手機「設定 → 隱私權與安全性 → 麥克風」允許使用麥克風。"
@@ -127,7 +208,6 @@ final class SpeechRecognitionManager: ObservableObject {
             return
         }
 
-        // 3. Configure recognizer for requested language
         let locale = Locale(identifier: localeIdentifier)
         guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
             errorMessage = "目前無法辨識這個語言，請確認手機「設定 → 一般 → 鍵盤 → 啟用聽寫」已開啟。"
@@ -138,11 +218,11 @@ final class SpeechRecognitionManager: ObservableObject {
 
         do {
             try AudioSessionCoordinator.setMicrophoneActive(true)
-            try beginAudioCaptureAndRecognition(using: recognizer)
-            isListening = true
+            activeSource = .microphone
+            try beginMicrophoneCaptureAndRecognition(using: recognizer)
             statusMessage = isUsingOnDeviceModel
-                ? "正在離線聽語音..."
-                : "正在聽語音..."
+                ? "正在離線收音..."
+                : "正在收音..."
         } catch {
             stopListening()
             errorMessage = "麥克風啟動失敗：\(error.localizedDescription)"
@@ -150,40 +230,53 @@ final class SpeechRecognitionManager: ObservableObject {
         }
     }
 
+    // MARK: - Shared Controls
+
     /// Updates spoken language live if the user switches source language while listening.
     func updateLanguageIfListening(localeIdentifier: String) {
-        guard isListening, localeIdentifier != activeLocaleIdentifier else { return }
+        guard activeSource != .none, localeIdentifier != activeLocaleIdentifier else { return }
         guard let callback = onRecognizedSegment else { return }
+        let currentSource = activeSource
         stopListening()
         Task {
-            await startListening(localeIdentifier: localeIdentifier, onRecognized: callback)
+            switch currentSource {
+            case .mediaAudio:
+                _ = await startMediaAudioListening(localeIdentifier: localeIdentifier, onRecognized: callback)
+            case .microphone:
+                await startMicrophoneListening(localeIdentifier: localeIdentifier, onRecognized: callback)
+            case .none:
+                break
+            }
         }
     }
 
     func stopListening() {
-        sessionRotationTimer?.invalidate()
-        sessionRotationTimer = nil
-        silenceCommitTimer?.invalidate()
-        silenceCommitTimer = nil
+        let wasMicrophone = (activeSource == .microphone)
+
+        tearDownRecognitionTaskOnly()
+        mediaSilenceDecayTimer?.invalidate()
+        mediaSilenceDecayTimer = nil
+
+        localAudioReceiver.stop()
+        isAudioUDPListening = false
+        isReceivingMediaAudioPackets = false
 
         isRestartingSession = false
-        recognitionRequest?.endAudio()
-        recognitionTask?.cancel()
-        recognitionRequest = nil
-        recognitionTask = nil
 
         if audioEngine.isRunning {
             audioEngine.stop()
         }
         audioEngine.inputNode.removeTap(onBus: 0)
 
-        isListening = false
+        activeSource = .none
         audioLevel = 0.0
         lastSubmittedText = ""
-        statusMessage = "已停止收音"
+        statusMessage = "已停止"
 
-        // Restore playback-only PiP session so microphone indicator turns off immediately
-        try? AudioSessionCoordinator.setMicrophoneActive(false)
+        if wasMicrophone {
+            // Restore playback-only PiP session so the orange microphone indicator turns off immediately
+            try? AudioSessionCoordinator.setMicrophoneActive(false)
+        }
     }
 
     func clearTranscript() {
@@ -192,30 +285,46 @@ final class SpeechRecognitionManager: ObservableObject {
         errorMessage = nil
     }
 
-    /// Checks whether the device supports offline on-device speech recognition for a locale.
     func supportsOfflineSpeech(for localeIdentifier: String) -> Bool {
         SFSpeechRecognizer(locale: Locale(identifier: localeIdentifier))?.supportsOnDeviceRecognition ?? false
     }
 
-    // MARK: - Private Recognition Lifecycle
+    // MARK: - Internal Media Audio Buffer Ingestion
 
-    private func beginAudioCaptureAndRecognition(using recognizer: SFSpeechRecognizer) throws {
-        tearDownRecognitionTaskOnly()
+    private func handleIncomingMediaAudioBuffer(_ buffer: AVAudioPCMBuffer, level: Float) {
+        guard activeSource == .mediaAudio else { return }
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
+        isReceivingMediaAudioPackets = true
+        audioLevel = (audioLevel * 0.55) + (level * 0.45)
 
-        if preferOnDeviceOnly && recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-            isUsingOnDeviceModel = true
-        } else {
-            // Gracefully allow system speech recognition if the user disabled offline-only mode
-            // or if the device's offline dictation asset isn't downloaded yet.
-            request.requiresOnDeviceRecognition = false
-            isUsingOnDeviceModel = false
+        // Reset decay timer so waveform rests smoothly when the video pauses
+        mediaSilenceDecayTimer?.invalidate()
+        mediaSilenceDecayTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSource == .mediaAudio else { return }
+                self.isReceivingMediaAudioPackets = false
+                self.audioLevel = 0.0
+                self.statusMessage = "等待影片播放聲音..."
+            }
         }
 
+        // Lazy spin-up: start recognition task as soon as real audio arrives (avoids idle error 1110)
+        if recognitionRequest == nil, !isRestartingSession, let recognizer = speechRecognizer {
+            startRecognitionTask(using: recognizer)
+            statusMessage = isUsingOnDeviceModel
+                ? "正在離線辨識影片語音（靜音也有效）"
+                : "正在辨識影片語音（靜音也有效）"
+        }
+
+        recognitionRequest?.append(buffer)
+    }
+
+    // MARK: - Private Recognition Lifecycle
+
+    private func beginMicrophoneCaptureAndRecognition(using recognizer: SFSpeechRecognizer) throws {
+        tearDownRecognitionTaskOnly()
+
+        let request = makeRecognitionRequest(for: recognizer)
         recognitionRequest = request
         lastSubmittedText = ""
         lastLiveSubmitTime = .distantPast
@@ -236,8 +345,7 @@ final class SpeechRecognitionManager: ObservableObject {
             request?.append(buffer)
             let rms = Self.computeNormalizedLevel(from: buffer)
             Task { @MainActor [weak self] in
-                guard let self, self.isListening else { return }
-                // Smooth meter for fluid Liquid Glass waveform animation
+                guard let self, self.activeSource == .microphone else { return }
                 self.audioLevel = (self.audioLevel * 0.65) + (rms * 0.35)
             }
         }
@@ -247,9 +355,40 @@ final class SpeechRecognitionManager: ObservableObject {
             try audioEngine.start()
         }
 
+        attachRecognitionTask(for: request, using: recognizer)
+    }
+
+    private func startRecognitionTask(using recognizer: SFSpeechRecognizer) {
+        tearDownRecognitionTaskOnly()
+        let request = makeRecognitionRequest(for: recognizer)
+        recognitionRequest = request
+        lastSubmittedText = ""
+        lastLiveSubmitTime = .distantPast
+        attachRecognitionTask(for: request, using: recognizer)
+    }
+
+    private func makeRecognitionRequest(for recognizer: SFSpeechRecognizer) -> SFSpeechAudioBufferRecognitionRequest {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+
+        if preferOnDeviceOnly && recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+            isUsingOnDeviceModel = true
+        } else {
+            request.requiresOnDeviceRecognition = false
+            isUsingOnDeviceModel = false
+        }
+        return request
+    }
+
+    private func attachRecognitionTask(
+        for request: SFSpeechAudioBufferRecognitionRequest,
+        using recognizer: SFSpeechRecognizer
+    ) {
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor [weak self] in
-                guard let self, self.isListening else { return }
+                guard let self, self.activeSource != .none else { return }
 
                 if let result {
                     let transcript = result.bestTranscription.formattedString
@@ -267,21 +406,27 @@ final class SpeechRecognitionManager: ObservableObject {
                 }
 
                 if let error {
-                    // Expected cancellation during manual stop or 45s seamless session rotation
                     if self.isRestartingSession { return }
                     let nsError = error as NSError
-                    // Code 1110 = "No speech detected"; seamlessly keep listening!
+
+                    // In Media Audio mode, error 1110 (no speech detected during paused video)
+                    // simply tears down cleanly and auto-resumes on the next audio packet.
+                    if self.activeSource == .mediaAudio && (nsError.code == 1110 || nsError.code == 216 || nsError.code == 203) {
+                        self.tearDownRecognitionTaskOnly()
+                        return
+                    }
+
                     if nsError.code == 1110 || nsError.code == 216 || nsError.code == 203 {
                         self.rotateRecognitionSession()
                     } else {
-                        self.errorMessage = "語音辨識中斷：\(error.localizedDescription)"
+                        self.errorMessage = "辨識暫時中斷：\(error.localizedDescription)"
                         self.rotateRecognitionSession()
                     }
                 }
             }
         }
 
-        // Proactively rotate every 45 seconds to bypass Apple's 1-minute continuous recognition limit
+        // Proactively rotate every 45 seconds to bypass Apple's 1-minute continuous recognition cap
         sessionRotationTimer?.invalidate()
         sessionRotationTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -291,10 +436,9 @@ final class SpeechRecognitionManager: ObservableObject {
     }
 
     private func rotateRecognitionSession() {
-        guard isListening, !isRestartingSession, let recognizer = speechRecognizer else { return }
+        guard activeSource != .none, !isRestartingSession, let recognizer = speechRecognizer else { return }
         isRestartingSession = true
 
-        // Commit any un-emitted tail transcript before rotating
         let pending = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         if !pending.isEmpty, pending != lastSubmittedText {
             emitForTranslation(pending)
@@ -302,15 +446,27 @@ final class SpeechRecognitionManager: ObservableObject {
 
         tearDownRecognitionTaskOnly()
 
+        let currentSource = activeSource
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
-            guard let self, self.isListening else { return }
+            try? await Task.sleep(for: .milliseconds(100))
+            guard let self, self.activeSource == currentSource else { return }
             self.isRestartingSession = false
-            do {
-                try self.beginAudioCaptureAndRecognition(using: recognizer)
-            } catch {
-                self.stopListening()
-                self.errorMessage = "語音續接失敗：\(error.localizedDescription)"
+
+            switch currentSource {
+            case .microphone:
+                do {
+                    try self.beginMicrophoneCaptureAndRecognition(using: recognizer)
+                } catch {
+                    self.stopListening()
+                    self.errorMessage = "收音續接失敗：\(error.localizedDescription)"
+                }
+            case .mediaAudio:
+                // Immediately ready for incoming UDP PCM buffers (or spins up on next packet)
+                if self.isReceivingMediaAudioPackets {
+                    self.startRecognitionTask(using: recognizer)
+                }
+            case .none:
+                break
             }
         }
     }
@@ -328,13 +484,7 @@ final class SpeechRecognitionManager: ObservableObject {
     }
 
     private func handleTranscriptUpdate(_ transcript: String, isFinal: Bool) {
-        // Keep only the most recent ~160 chars in long monologues so PiP stays crisp and readable
-        let displaySlice: String
-        if transcript.count > 180 {
-            displaySlice = String(transcript.suffix(180))
-        } else {
-            displaySlice = transcript
-        }
+        let displaySlice = transcript.count > 180 ? String(transcript.suffix(180)) : transcript
 
         if isFinal {
             silenceCommitTimer?.invalidate()
@@ -342,21 +492,19 @@ final class SpeechRecognitionManager: ObservableObject {
             return
         }
 
-        // Stream live translation updates every 0.75s when text meaningfully grew
         let now = Date()
         let grewEnough = abs(displaySlice.count - lastSubmittedText.count) >= 3
         if grewEnough && now.timeIntervalSince(lastLiveSubmitTime) >= 0.75 {
             emitForTranslation(displaySlice)
         }
 
-        // Also schedule a silence commit so the final few words always translate cleanly after pause
         silenceCommitTimer?.invalidate()
         silenceCommitTimer = Timer.scheduledTimer(
             withTimeInterval: silenceCommitSeconds,
             repeats: false
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isListening else { return }
+                guard let self, self.activeSource != .none else { return }
                 let latest = self.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                 let slice = latest.count > 180 ? String(latest.suffix(180)) : latest
                 if !slice.isEmpty, slice != self.lastSubmittedText {
@@ -399,7 +547,6 @@ final class SpeechRecognitionManager: ObservableObject {
             sum += sample * sample
         }
         let rms = sqrt(sum / Float(frameLength))
-        // Convert to perceptual 0...1 range
         let db = 20 * log10(max(rms, 0.000_01))
         let normalized = (db + 50) / 50
         return min(max(normalized, 0), 1)

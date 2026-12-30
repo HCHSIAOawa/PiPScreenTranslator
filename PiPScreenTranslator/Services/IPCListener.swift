@@ -3,15 +3,18 @@ import Foundation
 import Network
 
 /// Thread-safe snapshot box allowing `LocalOCRReceiver`'s UDP queue to reply with the latest
-/// `OCRSettingsPayload` (including foreground pause state) synchronously without blocking `@MainActor`.
+/// `OCRSettingsPayload` (including foreground OCR pause & internal app audio stream flags)
+/// synchronously without blocking `@MainActor`.
 private final class ThreadSafeSettingsBox: @unchecked Sendable {
     private let lock = NSLock()
     private var settings: OCRSettings
     private var pauseOCR: Bool
+    private var streamAppAudio: Bool
 
-    init(_ initial: OCRSettings, pauseOCR: Bool) {
+    init(_ initial: OCRSettings, pauseOCR: Bool, streamAppAudio: Bool) {
         self.settings = initial
         self.pauseOCR = pauseOCR
+        self.streamAppAudio = streamAppAudio
     }
 
     func updateSettings(_ newSettings: OCRSettings) {
@@ -20,21 +23,26 @@ private final class ThreadSafeSettingsBox: @unchecked Sendable {
         lock.unlock()
     }
 
-    func updatePauseOCR(_ shouldPause: Bool) {
+    func updateCaptureFlags(pauseOCR: Bool, streamAppAudio: Bool) {
         lock.lock()
-        pauseOCR = shouldPause
+        self.pauseOCR = pauseOCR
+        self.streamAppAudio = streamAppAudio
         lock.unlock()
     }
 
     func snapshot() -> OCRSettingsPayload {
         lock.lock()
         defer { lock.unlock() }
-        return OCRSettingsPayload(from: settings, pauseOCR: pauseOCR)
+        return OCRSettingsPayload(
+            from: settings,
+            pauseOCR: pauseOCR,
+            streamAppAudio: streamAppAudio
+        )
     }
 }
 
-/// Apple `Network` framework UDP listener receiving OCR packets from the Broadcast Upload
-/// Extension on localhost port `54321` — requiring zero App Group entitlements.
+/// Apple `Network` framework UDP listener receiving OCR & broadcast state packets from the
+/// Broadcast Upload Extension on localhost port `54321` — requiring zero App Group entitlements.
 final class LocalOCRReceiver: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.piptranslator.udp.listener", qos: .userInitiated)
     private let stateLock = NSLock()
@@ -147,32 +155,33 @@ final class LocalOCRReceiver: @unchecked Sendable {
     }
 }
 
-/// Coordinates the Main App's localhost UDP receiver (`127.0.0.1:54321`), bridging incoming
-/// OCR text into an `AsyncStream<String>` for SwiftUI's `.translationTask`.
-///
-/// Automatically pauses incoming OCR packets while the Main App is in the foreground and
-/// strips any PiP self-echo lines so the app never recursively translates itself.
+/// Coordinates the Main App's localhost UDP control/OCR receiver (`127.0.0.1:54321`), bridging
+/// incoming OCR or Voice text into an `AsyncStream<String>` for SwiftUI's `.translationTask`,
+/// and syncing active capture mode flags (`pauseOCR`, `streamAppAudio`) back to the Extension.
 @MainActor
 final class IPCListener: ObservableObject {
     @Published private(set) var latestOCRText: String = ""
     @Published private(set) var lastOCRDate: Date?
     @Published private(set) var isBroadcastActive: Bool = false
-    @Published private(set) var broadcastStatusMessage: String = "尚未開始螢幕錄影"
+    @Published private(set) var isExtensionStreamingAudio: Bool = false
+    @Published private(set) var broadcastStatusMessage: String = "尚未開始"
     @Published private(set) var extensionMemoryMB: Double = 0
     @Published private(set) var isUDPListening: Bool = false
     @Published private(set) var listenerErrorMessage: String?
     @Published private(set) var receivedPacketCount: Int = 0
     @Published private(set) var isMainAppInForeground: Bool = true
     @Published private(set) var isScreenModeActive: Bool = true
+    @Published private(set) var isMediaAudioModeActive: Bool = false
 
     private var streamContinuations: [UUID: AsyncStream<String>.Continuation] = [:]
-    private let settingsBox = ThreadSafeSettingsBox(.default, pauseOCR: true)
+    private let settingsBox = ThreadSafeSettingsBox(.default, pauseOCR: true, streamAppAudio: false)
     private let receiver = LocalOCRReceiver()
 
     private var recentPiPOutputs: [String] = [
         "準備好了，切去別的畫面就會自動翻譯",
         "螢幕翻譯已就緒",
-        "語音翻譯已就緒",
+        "影片語音已就緒（靜音也能翻）",
+        "真實收音已就緒",
         "翻譯失敗"
     ]
     private var lastFilteredOCRText: String = ""
@@ -185,28 +194,34 @@ final class IPCListener: ObservableObject {
         receiver.stop()
     }
 
-    /// Updates foreground state so the Extension automatically pauses OCR while the user is
-    /// viewing the Main App's own UI, preventing recursive self-translation loops.
+    /// Updates foreground state so the Extension automatically pauses Screen OCR while viewing
+    /// the Main App's own UI, preventing recursive self-translation loops.
     func setForegroundState(_ inForeground: Bool) {
         isMainAppInForeground = inForeground
-        syncEffectivePauseFlag()
+        syncEffectiveFlags()
         if !inForeground && isScreenModeActive {
-            // Reset dedup memory when leaving Main App so the first screen in target app translates cleanly
             lastFilteredOCRText = ""
         }
     }
 
-    /// Enables or mutes Screen OCR ingestion when toggling between Screen Mode and Voice Mode.
-    func setScreenModeActive(_ active: Bool) {
-        isScreenModeActive = active
-        syncEffectivePauseFlag()
-        if active {
+    /// Synchronizes which ReplayKit capture path the Broadcast Extension should run.
+    func setActiveModes(screenOCR: Bool, mediaAudio: Bool) {
+        isScreenModeActive = screenOCR
+        isMediaAudioModeActive = mediaAudio
+        if !mediaAudio {
+            isExtensionStreamingAudio = false
+        }
+        syncEffectiveFlags()
+        if screenOCR {
             lastFilteredOCRText = ""
         }
     }
 
-    private func syncEffectivePauseFlag() {
-        settingsBox.updatePauseOCR(isMainAppInForeground || !isScreenModeActive)
+    private func syncEffectiveFlags() {
+        settingsBox.updateCaptureFlags(
+            pauseOCR: isMainAppInForeground || !isScreenModeActive,
+            streamAppAudio: isMediaAudioModeActive
+        )
     }
 
     /// Updates the live OCR settings returned to the Broadcast Extension on every UDP packet.
@@ -304,6 +319,12 @@ final class IPCListener: ObservableObject {
         }
         if let active = packet.active {
             isBroadcastActive = active
+            if !active {
+                isExtensionStreamingAudio = false
+            }
+        }
+        if let audioStreaming = packet.audioStreaming {
+            isExtensionStreamingAudio = audioStreaming
         }
         if let status = packet.statusMessage, !status.isEmpty {
             broadcastStatusMessage = status

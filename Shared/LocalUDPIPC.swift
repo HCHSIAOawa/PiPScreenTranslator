@@ -14,6 +14,7 @@ public struct LocalUDPPacket: Codable, Sendable {
     public let active: Bool?
     public let statusMessage: String?
     public let memoryMB: Double?
+    public let audioStreaming: Bool?
     public let timestamp: Double
 
     public init(
@@ -22,6 +23,7 @@ public struct LocalUDPPacket: Codable, Sendable {
         active: Bool? = nil,
         statusMessage: String? = nil,
         memoryMB: Double? = nil,
+        audioStreaming: Bool? = nil,
         timestamp: Double = Date().timeIntervalSince1970
     ) {
         self.kind = kind
@@ -34,12 +36,13 @@ public struct LocalUDPPacket: Codable, Sendable {
         self.active = active
         self.statusMessage = statusMessage
         self.memoryMB = memoryMB
+        self.audioStreaming = audioStreaming
         self.timestamp = timestamp
     }
 }
 
 /// Optional UDP reply sent back by the Main App to synchronize live `OCRSettings`
-/// (selected OCR language, ROI region, interval, recognition mode) without App Groups.
+/// and active capture flags (`pauseOCR`, `streamAppAudio`) without App Groups.
 public struct LocalUDPReply: Codable, Sendable {
     public let ok: Bool
     public let settings: OCRSettingsPayload
@@ -50,11 +53,8 @@ public struct LocalUDPReply: Codable, Sendable {
     }
 }
 
-/// Lightweight Apple `Network` framework UDP sender used inside the Broadcast Upload Extension.
-///
-/// Sends JSON datagrams to `127.0.0.1:54321`, optionally captures the Main App's live
-/// `OCRSettings` reply on the same UDP socket, and automatically cancels within 350 ms
-/// so memory usage stays well below ReplayKit's 50 MB extension limit.
+/// Lightweight Apple `Network` framework UDP sender used inside the Broadcast Upload Extension
+/// for control/OCR messages (`127.0.0.1:54321`).
 public final class LocalUDPSender: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.piptranslator.udp.sender", qos: .userInitiated)
     private let host: NWEndpoint.Host
@@ -101,5 +101,71 @@ public final class LocalUDPSender: @unchecked Sendable {
                 connection.cancel()
             }
         })
+    }
+}
+
+/// Persistent low-overhead UDP sender streaming 16 kHz mono Int16 PCM audio packets
+/// from ReplayKit Broadcast Upload Extension (`.audioApp`) to Main App (`127.0.0.1:54322`).
+///
+/// Uses bounded in-flight backpressure so extension RAM stays flat (< 1 MB) even if the
+/// Main App isn't currently listening.
+public final class LocalAudioUDPSender: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.piptranslator.udp.audio.sender", qos: .userInteractive)
+    private let host: NWEndpoint.Host
+    private let port: NWEndpoint.Port
+    private var connection: NWConnection?
+    private var inFlightCount: Int = 0
+    private let maxInFlight: Int = 4
+
+    public init(
+        host: String = SharedConfig.udpHost,
+        port: UInt16 = SharedConfig.audioUDPPort
+    ) {
+        self.host = NWEndpoint.Host(host)
+        self.port = NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(integerLiteral: 54322)
+    }
+
+    public func sendAudioFrame(_ data: Data) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.inFlightCount < self.maxInFlight else { return }
+
+            let conn = self.ensureConnection()
+            self.inFlightCount += 1
+            conn.send(content: data, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                self.inFlightCount = max(0, self.inFlightCount - 1)
+                if error != nil {
+                    self.resetConnection()
+                }
+            })
+        }
+    }
+
+    public func stop() {
+        queue.async { [weak self] in
+            self?.resetConnection()
+        }
+    }
+
+    private func ensureConnection() -> NWConnection {
+        if let connection {
+            return connection
+        }
+        let conn = NWConnection(host: host, port: port, using: .udp)
+        conn.stateUpdateHandler = { [weak self] state in
+            if case .failed = state {
+                self?.resetConnection()
+            }
+        }
+        conn.start(queue: queue)
+        connection = conn
+        return conn
+    }
+
+    private func resetConnection() {
+        connection?.cancel()
+        connection = nil
+        inFlightCount = 0
     }
 }

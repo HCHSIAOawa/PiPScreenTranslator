@@ -1,31 +1,42 @@
 import SwiftUI
 
-/// Active input mode separating Screen Translation and Voice Translation cleanly.
+/// Three completely separated input modes:
+/// 1. `.screen`: Reads on-screen text (Vision OCR via ReplayKit `.video`)
+/// 2. `.mediaAudio`: Reads internal app/video audio even when muted (ReplayKit `.audioApp` -> UDP)
+/// 3. `.microphone`: Reads real ambient/spoken voice via iPhone microphone (`AVAudioEngine`)
 enum TranslationInputMode: String, CaseIterable, Identifiable, Sendable {
     case screen
-    case voice
+    case mediaAudio
+    case microphone
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .screen: return "螢幕翻譯"
-        case .voice: return "語音翻譯"
+        case .screen: return "螢幕文字"
+        case .mediaAudio: return "影片語音"
+        case .microphone: return "真實收音"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .screen: return "rectangle.dashed.badge.record"
-        case .voice: return "waveform.and.mic"
+        case .screen: return "text.viewfinder"
+        case .mediaAudio: return "play.tv.fill"
+        case .microphone: return "mic.fill"
         }
     }
 
     var accentColor: Color {
         switch self {
         case .screen: return .blue
-        case .voice: return .purple
+        case .mediaAudio: return .teal
+        case .microphone: return .purple
         }
+    }
+
+    var isVoiceMode: Bool {
+        self == .mediaAudio || self == .microphone
     }
 }
 
@@ -34,6 +45,30 @@ enum TranslationInputMode: String, CaseIterable, Identifiable, Sendable {
 struct LiquidGlassBackdrop: View {
     let mode: TranslationInputMode
     @Environment(\.colorScheme) private var colorScheme
+
+    private var primaryOrbColor: Color {
+        switch mode {
+        case .screen: return .blue
+        case .mediaAudio: return .teal
+        case .microphone: return .purple
+        }
+    }
+
+    private var secondaryOrbColor: Color {
+        switch mode {
+        case .screen: return .cyan
+        case .mediaAudio: return .mint
+        case .microphone: return .pink
+        }
+    }
+
+    private var tertiaryOrbColor: Color {
+        switch mode {
+        case .screen: return .indigo
+        case .mediaAudio: return .blue
+        case .microphone: return .indigo
+        }
+    }
 
     var body: some View {
         // Using GeometryReader ensures the backdrop's proposed size NEVER grows wider
@@ -48,8 +83,7 @@ struct LiquidGlassBackdrop: View {
                     .fill(
                         RadialGradient(
                             colors: [
-                                (mode == .screen ? Color.blue : Color.purple)
-                                    .opacity(colorScheme == .dark ? 0.42 : 0.28),
+                                primaryOrbColor.opacity(colorScheme == .dark ? 0.42 : 0.28),
                                 Color.clear
                             ],
                             center: .center,
@@ -65,8 +99,7 @@ struct LiquidGlassBackdrop: View {
                     .fill(
                         RadialGradient(
                             colors: [
-                                (mode == .screen ? Color.cyan : Color.pink)
-                                    .opacity(colorScheme == .dark ? 0.34 : 0.24),
+                                secondaryOrbColor.opacity(colorScheme == .dark ? 0.34 : 0.24),
                                 Color.clear
                             ],
                             center: .center,
@@ -82,8 +115,7 @@ struct LiquidGlassBackdrop: View {
                     .fill(
                         RadialGradient(
                             colors: [
-                                (mode == .screen ? Color.indigo : Color.teal)
-                                    .opacity(colorScheme == .dark ? 0.24 : 0.16),
+                                tertiaryOrbColor.opacity(colorScheme == .dark ? 0.24 : 0.16),
                                 Color.clear
                             ],
                             center: .center,

@@ -8,6 +8,12 @@ import Foundation
 public enum SharedConfig {
     public static let udpHost = "127.0.0.1"
     public static let udpPort: UInt16 = 54321
+    /// Dedicated localhost UDP port streaming 16 kHz mono Int16 PCM from ReplayKit `.audioApp`
+    /// (works even when the iPhone is completely muted / volume at 0%).
+    public static let audioUDPPort: UInt16 = 54322
+    public static let audioSampleRate: Double = 16_000
+    /// 4-byte ASCII magic header `"PCM1"` prefixed to each localhost PCM audio datagram.
+    public static let audioPacketMagic: [UInt8] = [0x50, 0x43, 0x4D, 0x31]
     public static let extensionSuffix = "BroadcastUpload"
 
     /// Resolves the embedded Broadcast Upload Extension bundle identifier at runtime

@@ -249,16 +249,24 @@ struct SettingsSheetView: View {
             diagnosticRow(
                 title: "畫面傳輸狀態",
                 value: ipcListener.isUDPListening
-                    ? "正常運作中（本機連線）"
+                    ? "正常運作中（本機 Port \(SharedConfig.udpPort)）"
                     : (ipcListener.listenerErrorMessage ?? "啟動中")
             )
             diagnosticRow(
-                title: "已收到畫面文字次數",
+                title: "影片語音串流通道",
+                value: speechManager.isAudioUDPListening
+                    ? (speechManager.isReceivingMediaAudioPackets
+                        ? "接收影片聲音中（本機 Port \(SharedConfig.audioUDPPort)）"
+                        : "等待影片聲音（本機 Port \(SharedConfig.audioUDPPort)）")
+                    : "待機中"
+            )
+            diagnosticRow(
+                title: "已收到畫面資料次數",
                 value: "\(ipcListener.receivedPacketCount) 次"
             )
             if ipcListener.extensionMemoryMB > 0 {
                 diagnosticRow(
-                    title: "螢幕讀取記憶體用量",
+                    title: "錄影模組記憶體用量",
                     value: String(format: "%.1f MB", ipcListener.extensionMemoryMB)
                 )
             }
@@ -267,7 +275,7 @@ struct SettingsSheetView: View {
         } header: {
             Text("進階狀態（除錯用）")
         } footer: {
-            Text("完全在本機運作，不需要網路也不需要額外權限。")
+            Text("螢幕文字與影片語音（靜音可辨識）皆透過本機內部傳輸，真實收音則使用手機麥克風，三者完全獨立運作。")
         }
     }
 

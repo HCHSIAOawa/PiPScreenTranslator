@@ -23,7 +23,7 @@ struct ContentView: View {
         SharedConfig.resolveBroadcastExtensionBundleID()
     }
 
-    /// Spoken locale used by `SFSpeechRecognizer` in Voice Mode.
+    /// Spoken locale used by `SFSpeechRecognizer` in both Media Audio and Real Mic modes.
     private var effectiveVoiceLanguage: LanguageOption {
         translationController.sourceLanguage.isAutoDetect
             ? .english
@@ -38,18 +38,16 @@ struct ContentView: View {
                     pipPreviewCard
                     languageSelectionCard
 
-                    if activeMode == .screen {
+                    switch activeMode {
+                    case .screen:
                         screenModeSection
-                            .transition(.asymmetric(
-                                insertion: .opacity.combined(with: .move(edge: .leading)),
-                                removal: .opacity
-                            ))
-                    } else {
-                        voiceModeSection
-                            .transition(.asymmetric(
-                                insertion: .opacity.combined(with: .move(edge: .trailing)),
-                                removal: .opacity
-                            ))
+                            .transition(.opacity)
+                    case .mediaAudio:
+                        mediaAudioModeSection
+                            .transition(.opacity)
+                    case .microphone:
+                        microphoneModeSection
+                            .transition(.opacity)
                     }
 
                     liveOutputCard
@@ -92,15 +90,30 @@ struct ContentView: View {
         }
         .onAppear {
             ipcListener.setForegroundState(true)
-            ipcListener.setScreenModeActive(activeMode == .screen)
+            ipcListener.setActiveModes(
+                screenOCR: activeMode == .screen,
+                mediaAudio: activeMode == .mediaAudio
+            )
             ipcListener.updateLiveOCRSettings(translationController.ocrSettings)
             ipcListener.startListenerIfNeeded()
         }
         .onChange(of: activeMode) { _, newMode in
             handleModeSwitch(to: newMode)
         }
+        .onChange(of: ipcListener.isBroadcastActive) { _, isActive in
+            // Auto-arm or cleanly stop muted video speech recognition when ReplayKit broadcast toggles
+            if activeMode == .mediaAudio {
+                if isActive {
+                    Task {
+                        await armMediaAudioRecognizer()
+                    }
+                } else if speechManager.isListeningToMediaAudio {
+                    speechManager.stopListening()
+                }
+            }
+        }
         .onChange(of: translationController.sourceLanguage) { _, _ in
-            if activeMode == .voice {
+            if activeMode.isVoiceMode {
                 speechManager.updateLanguageIfListening(
                     localeIdentifier: effectiveVoiceLanguage.speechLocaleIdentifier
                 )
@@ -120,7 +133,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Mode Switching Logic
+    // MARK: - 3-Mode Switching Logic
 
     private func handleModeSwitch(to newMode: TranslationInputMode) {
         switch newMode {
@@ -128,39 +141,70 @@ struct ContentView: View {
             if speechManager.isListening {
                 speechManager.stopListening()
             }
-            ipcListener.setScreenModeActive(true)
+            ipcListener.setActiveModes(screenOCR: true, mediaAudio: false)
             pipManager.updateStatus("螢幕翻譯已就緒")
-        case .voice:
-            ipcListener.setScreenModeActive(false)
+
+        case .mediaAudio:
+            if speechManager.isListeningToMicrophone {
+                speechManager.stopListening()
+            }
+            ipcListener.setActiveModes(screenOCR: false, mediaAudio: true)
             if translationController.sourceLanguage.isAutoDetect {
                 translationController.sourceLanguage = .english
             }
-            pipManager.updateStatus("語音翻譯已就緒")
+            pipManager.updateStatus("影片語音已就緒（靜音也能翻）")
+            if ipcListener.isBroadcastActive {
+                Task {
+                    await armMediaAudioRecognizer()
+                }
+            }
+
+        case .microphone:
+            if speechManager.isListeningToMediaAudio {
+                speechManager.stopListening()
+            }
+            ipcListener.setActiveModes(screenOCR: false, mediaAudio: false)
+            if translationController.sourceLanguage.isAutoDetect {
+                translationController.sourceLanguage = .english
+            }
+            pipManager.updateStatus("真實收音已就緒")
         }
     }
 
-    // MARK: - 0. Compact Floating Liquid Glass Mode Switcher
+    @discardableResult
+    private func armMediaAudioRecognizer() async -> Bool {
+        ipcListener.setActiveModes(screenOCR: false, mediaAudio: true)
+        return await speechManager.startMediaAudioListening(
+            localeIdentifier: effectiveVoiceLanguage.speechLocaleIdentifier
+        ) { recognizedText in
+            ipcListener.submitVoiceText(recognizedText)
+        }
+    }
+
+    // MARK: - 0. 3-Tab Floating Liquid Glass Mode Switcher
 
     private var modeSwitcherBar: some View {
-        AdaptiveGlassGroup(spacing: 8) {
-            HStack(spacing: 8) {
+        AdaptiveGlassGroup(spacing: 6) {
+            HStack(spacing: 6) {
                 ForEach(TranslationInputMode.allCases) { mode in
                     let isSelected = (activeMode == mode)
                     Button {
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.84)) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
                             activeMode = mode
                         }
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 4) {
                             Image(systemName: mode.systemImage)
-                                .font(.subheadline.weight(.semibold))
+                                .font(.caption.weight(.semibold))
                             Text(mode.title)
-                                .font(.subheadline.weight(.semibold))
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
                         .foregroundStyle(isSelected ? .white : .primary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 6)
                         .interactiveLiquidGlassCapsule(
                             tint: isSelected ? mode.accentColor : nil
                         )
@@ -259,27 +303,40 @@ struct ContentView: View {
                 .frostedWell(cornerRadius: 14)
             }
 
-            // Plain status pills
+            // Mode-aware plain status pills
             HStack(spacing: 8) {
-                if activeMode == .screen {
+                switch activeMode {
+                case .screen:
                     telemetryPill(
                         icon: ipcListener.isBroadcastActive ? "record.circle.fill" : "record.circle",
                         text: ipcListener.isBroadcastActive ? "讀取畫面中" : "未開始讀畫面",
                         tint: ipcListener.isBroadcastActive ? .red : .secondary
                     )
-
                     telemetryPill(
                         icon: ipcListener.isUDPListening ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
                         text: ipcListener.isUDPListening ? "本機連線正常" : "連線準備中",
                         tint: ipcListener.isUDPListening ? .green : .orange
                     )
-                } else {
+
+                case .mediaAudio:
+                    let receiving = speechManager.isReceivingMediaAudioPackets || ipcListener.isExtensionStreamingAudio
                     telemetryPill(
-                        icon: speechManager.isListening ? "mic.fill" : "mic.slash",
-                        text: speechManager.isListening ? "正在聽語音" : "未收音",
-                        tint: speechManager.isListening ? .pink : .secondary
+                        icon: receiving ? "waveform.circle.fill" : "speaker.slash.circle",
+                        text: receiving ? "正在聽影片聲音" : (ipcListener.isBroadcastActive ? "等影片播放中" : "未連接畫面"),
+                        tint: receiving ? .teal : (ipcListener.isBroadcastActive ? .blue : .secondary)
+                    )
+                    telemetryPill(
+                        icon: "speaker.slash.fill",
+                        text: "靜音也能辨識",
+                        tint: .mint
                     )
 
+                case .microphone:
+                    telemetryPill(
+                        icon: speechManager.isListeningToMicrophone ? "mic.fill" : "mic.slash",
+                        text: speechManager.isListeningToMicrophone ? "麥克風收音中" : "未收音",
+                        tint: speechManager.isListeningToMicrophone ? .pink : .secondary
+                    )
                     let offlineReady = speechManager.supportsOfflineSpeech(
                         for: effectiveVoiceLanguage.speechLocaleIdentifier
                     )
@@ -309,7 +366,9 @@ struct ContentView: View {
                 .foregroundStyle(.blue)
             }
 
-            if activeMode == .screen, let listenerError = ipcListener.listenerErrorMessage {
+            if (activeMode == .screen || activeMode == .mediaAudio),
+               let listenerError = ipcListener.listenerErrorMessage
+            {
                 Text("本機連線異常：\(listenerError)。如果跳出區域網路權限提示，請點「允許」。")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -341,7 +400,6 @@ struct ContentView: View {
                         if dragStartRatio == nil {
                             dragStartRatio = start
                         }
-                        // Drag right or up -> wider subtitle bar; drag left or down -> taller box
                         let delta = Double((value.translation.width - value.translation.height) / 140.0)
                         pipManager.setAspectRatio(start + delta)
                     }
@@ -372,7 +430,7 @@ struct ContentView: View {
             AdaptiveGlassGroup(spacing: 8) {
                 HStack(spacing: 8) {
                     Menu {
-                        ForEach(activeMode == .voice ? LanguageOption.allTargets : LanguageOption.allSources) { lang in
+                        ForEach(activeMode.isVoiceMode ? LanguageOption.allTargets : LanguageOption.allSources) { lang in
                             Button {
                                 translationController.sourceLanguage = lang
                             } label: {
@@ -385,8 +443,8 @@ struct ContentView: View {
                         }
                     } label: {
                         languageButtonLabel(
-                            title: activeMode == .voice ? "聽什麼語言" : "畫面語言",
-                            value: (activeMode == .voice
+                            title: sourceLanguagePromptTitle,
+                            value: (activeMode.isVoiceMode
                                 ? effectiveVoiceLanguage.displayName
                                 : translationController.sourceLanguage.displayName)
                         )
@@ -456,12 +514,20 @@ struct ContentView: View {
         .frostedCard(cornerRadius: 24)
     }
 
-    // MARK: - 3A. Screen Mode Controls (Separated)
+    private var sourceLanguagePromptTitle: String {
+        switch activeMode {
+        case .screen: return "畫面語言"
+        case .mediaAudio: return "影片語言"
+        case .microphone: return "收音語言"
+        }
+    }
+
+    // MARK: - 3A. Mode 1: Screen Text (OCR) Controls
 
     private var screenModeSection: some View {
         VStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 11) {
-                Label("開始翻譯螢幕", systemImage: "rectangle.dashed.badge.record")
+                Label("開始翻譯螢幕文字", systemImage: "text.viewfinder")
                     .font(.subheadline.weight(.semibold))
 
                 AdaptiveGlassGroup(spacing: 10) {
@@ -470,6 +536,7 @@ struct ContentView: View {
 
                         HStack(spacing: 10) {
                             Button {
+                                ipcListener.setActiveModes(screenOCR: true, mediaAudio: false)
                                 broadcastTriggerToken += 1
                             } label: {
                                 HStack(spacing: 11) {
@@ -484,10 +551,10 @@ struct ContentView: View {
                                         )
 
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(ipcListener.isBroadcastActive ? "2. 停止讀畫面" : "2. 開始讀畫面")
+                                        Text(ipcListener.isBroadcastActive ? "2. 停止讀畫面" : "2. 開始讀畫面文字")
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(.primary)
-                                        Text("點一下選「開始直播」，切去遊戲就能翻")
+                                        Text("點一下選「開始直播」，切去遊戲或文章就能翻")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                             .fixedSize(horizontal: false, vertical: true)
@@ -521,15 +588,118 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 3B. Voice Mode Controls (Separated)
+    // MARK: - 3B. Mode 2: Muted Video / App Internal Audio Controls (Works Even When Muted!)
 
-    private var voiceModeSection: some View {
+    private var mediaAudioModeSection: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
-                Label("開始語音翻譯", systemImage: "waveform.and.mic")
+                Label("辨識畫面裡的影片語音", systemImage: "play.tv.fill")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                if speechManager.isListening {
+                statusBadge(
+                    text: speechManager.isReceivingMediaAudioPackets ? "收聽影片中" : "靜音也有效",
+                    color: .teal
+                )
+            }
+
+            AdaptiveGlassGroup(spacing: 10) {
+                VStack(spacing: 10) {
+                    pipActionButton(stepPrefix: "1.")
+
+                    HStack(spacing: 10) {
+                        Button {
+                            Task {
+                                let ready = await armMediaAudioRecognizer()
+                                if ready {
+                                    broadcastTriggerToken += 1
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 11) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color.white.opacity(0.22))
+                                        .frame(width: 42, height: 42)
+                                        .scaleEffect(speechManager.isReceivingMediaAudioPackets
+                                            ? (1.0 + CGFloat(speechManager.audioLevel) * 0.22)
+                                            : 1.0)
+                                        .animation(.easeOut(duration: 0.12), value: speechManager.audioLevel)
+
+                                    Image(systemName: ipcListener.isBroadcastActive ? "stop.fill" : "captions.bubble.fill")
+                                        .font(.title3.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                }
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(ipcListener.isBroadcastActive ? "2. 停止讀影片聲音" : "2. 開始辨識影片語音")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(ipcListener.isBroadcastActive
+                                        ? speechManager.statusMessage
+                                        : "點一下選「開始直播」，切去影片就算靜音也能翻")
+                                        .font(.caption2)
+                                        .opacity(0.92)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 2)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(12)
+                            .interactiveLiquidGlassRect(
+                                cornerRadius: 20,
+                                tint: ipcListener.isBroadcastActive ? .red : .teal
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        BroadcastPickerView(
+                            preferredExtension: extensionBundleID,
+                            triggerToken: $broadcastTriggerToken
+                        )
+                        .frame(width: 48, height: 48)
+                        .interactiveLiquidGlassCircle(
+                            tint: ipcListener.isBroadcastActive ? .red : .teal
+                        )
+                    }
+                }
+            }
+
+            // Live internal video audio waveform (moves even when iPhone is muted!)
+            VoiceWaveformBar(
+                level: speechManager.isListeningToMediaAudio ? speechManager.audioLevel : 0,
+                isActive: speechManager.isReceivingMediaAudioPackets,
+                colors: [.teal, .mint, .cyan]
+            )
+            .frame(height: 30)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frostedWell(cornerRadius: 16)
+
+            // Silence cadence chips
+            voiceCadenceSelector(tint: .teal)
+
+            if let voiceError = speechManager.errorMessage {
+                Text(voiceError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            Text("直接擷取系統裡面的影片聲音，不用開麥克風，把手機轉靜音或音量調到 0 也能照常辨識翻譯（部分版權加密影音可能無聲）。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frostedCard(cornerRadius: 24)
+    }
+
+    // MARK: - 3C. Mode 3: Real Microphone Capture Controls (Completely Separated)
+
+    private var microphoneModeSection: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Label("真實環境麥克風收音", systemImage: "mic.fill")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if speechManager.isListeningToMicrophone {
                     statusBadge(
                         text: speechManager.isUsingOnDeviceModel ? "離線收音中" : "收音中",
                         color: .pink
@@ -542,8 +712,8 @@ struct ContentView: View {
                     pipActionButton(stepPrefix: "1.")
 
                     Button {
-                        ipcListener.setScreenModeActive(false)
-                        speechManager.toggleListening(
+                        ipcListener.setActiveModes(screenOCR: false, mediaAudio: false)
+                        speechManager.toggleMicrophoneListening(
                             localeIdentifier: effectiveVoiceLanguage.speechLocaleIdentifier
                         ) { recognizedText in
                             ipcListener.submitVoiceText(recognizedText)
@@ -554,20 +724,22 @@ struct ContentView: View {
                                 Circle()
                                     .fill(Color.white.opacity(0.22))
                                     .frame(width: 42, height: 42)
-                                    .scaleEffect(speechManager.isListening ? (1.0 + CGFloat(speechManager.audioLevel) * 0.25) : 1.0)
+                                    .scaleEffect(speechManager.isListeningToMicrophone
+                                        ? (1.0 + CGFloat(speechManager.audioLevel) * 0.25)
+                                        : 1.0)
                                     .animation(.easeOut(duration: 0.12), value: speechManager.audioLevel)
 
-                                Image(systemName: speechManager.isListening ? "stop.fill" : "mic.fill")
+                                Image(systemName: speechManager.isListeningToMicrophone ? "stop.fill" : "mic.fill")
                                     .font(.title3.weight(.bold))
                                     .foregroundStyle(.white)
                             }
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(speechManager.isListening ? "2. 停止聽語音" : "2. 開始聽語音")
+                                Text(speechManager.isListeningToMicrophone ? "2. 停止麥克風收音" : "2. 開始真實收音")
                                     .font(.subheadline.weight(.semibold))
-                                Text(speechManager.isListening
+                                Text(speechManager.isListeningToMicrophone
                                     ? speechManager.statusMessage
-                                    : "直接翻譯周圍的對話、影片或遊戲聲音")
+                                    : "用手機麥克風收錄旁邊講話、電視或電腦的聲音")
                                     .font(.caption2)
                                     .opacity(0.92)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -578,43 +750,25 @@ struct ContentView: View {
                         .padding(12)
                         .interactiveLiquidGlassRect(
                             cornerRadius: 20,
-                            tint: speechManager.isListening ? .pink : .purple
+                            tint: speechManager.isListeningToMicrophone ? .pink : .purple
                         )
                     }
                     .buttonStyle(.plain)
                 }
             }
 
-            // Live audio waveform visualizer
+            // Live microphone waveform visualizer
             VoiceWaveformBar(
-                level: speechManager.audioLevel,
-                isActive: speechManager.isListening
+                level: speechManager.isListeningToMicrophone ? speechManager.audioLevel : 0,
+                isActive: speechManager.isListeningToMicrophone,
+                colors: [.pink, .purple, .indigo]
             )
             .frame(height: 30)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .frostedWell(cornerRadius: 16)
 
-            // Plain silence cadence selector
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("講完停多久翻一次")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(String(format: "%.1f 秒", speechManager.silenceCommitSeconds))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-
-                AdaptiveGlassGroup(spacing: 6) {
-                    HStack(spacing: 6) {
-                        voiceCadenceChip(title: "快 0.6秒", value: 0.6)
-                        voiceCadenceChip(title: "剛好 0.9秒", value: 0.9)
-                        voiceCadenceChip(title: "慢 1.5秒", value: 1.5)
-                    }
-                }
-            }
+            voiceCadenceSelector(tint: .purple)
 
             if let voiceError = speechManager.errorMessage {
                 Text(voiceError)
@@ -622,7 +776,7 @@ struct ContentView: View {
                     .foregroundStyle(.orange)
             }
 
-            Text("小提醒：先開懸浮小窗再點開始聽語音，切去別的 App 也能繼續在背景收音翻譯。")
+            Text("小提醒：這是用手機麥克風收錄真實聲音的模式，跟「影片語音」完全分開；先開小窗再按開始，切到別的 App 也能繼續聽。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -630,7 +784,7 @@ struct ContentView: View {
         .frostedCard(cornerRadius: 24)
     }
 
-    // MARK: - Shared Step 1 Floating Window Action Button
+    // MARK: - Shared Controls
 
     private func pipActionButton(stepPrefix: String) -> some View {
         Button {
@@ -668,7 +822,29 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
-    private func voiceCadenceChip(title: String, value: Double) -> some View {
+    private func voiceCadenceSelector(tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("講完停多久翻一次")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(String(format: "%.1f 秒", speechManager.silenceCommitSeconds))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            AdaptiveGlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    voiceCadenceChip(title: "快 0.6秒", value: 0.6, tint: tint)
+                    voiceCadenceChip(title: "剛好 0.9秒", value: 0.9, tint: tint)
+                    voiceCadenceChip(title: "慢 1.5秒", value: 1.5, tint: tint)
+                }
+            }
+        }
+    }
+
+    private func voiceCadenceChip(title: String, value: Double, tint: Color) -> some View {
         let selected = abs(speechManager.silenceCommitSeconds - value) < 0.05
         return Button {
             withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
@@ -681,7 +857,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 7)
                 .padding(.horizontal, 8)
-                .interactiveLiquidGlassCapsule(tint: selected ? .purple : nil)
+                .interactiveLiquidGlassCapsule(tint: selected ? tint : nil)
         }
         .buttonStyle(.plain)
     }
@@ -762,7 +938,7 @@ struct ContentView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(activeMode == .voice ? "聽到的內容" : "讀到的原文")
+                Text(originalTranscriptHeader)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                 ScrollView {
@@ -833,8 +1009,16 @@ struct ContentView: View {
         .frostedCard(cornerRadius: 24)
     }
 
+    private var originalTranscriptHeader: String {
+        switch activeMode {
+        case .screen: return "讀到的畫面文字"
+        case .mediaAudio: return "聽到的影片語音"
+        case .microphone: return "麥克風聽到的內容"
+        }
+    }
+
     private var currentOriginalPreview: String {
-        if activeMode == .voice && !speechManager.liveTranscript.isEmpty {
+        if activeMode.isVoiceMode && !speechManager.liveTranscript.isEmpty {
             return speechManager.liveTranscript
         }
         return ipcListener.latestOCRText
@@ -977,6 +1161,7 @@ struct ContentView: View {
 private struct VoiceWaveformBar: View {
     let level: Float
     let isActive: Bool
+    var colors: [Color] = [.pink, .purple, .indigo]
 
     private let multipliers: [CGFloat] = [
         0.35, 0.58, 0.82, 0.65, 1.0, 0.90, 0.72, 0.96, 0.80, 0.54, 0.68, 0.40
@@ -993,7 +1178,7 @@ private struct VoiceWaveformBar: View {
                     .fill(
                         LinearGradient(
                             colors: isActive
-                                ? [.pink, .purple, .indigo]
+                                ? colors
                                 : [Color.secondary.opacity(0.35), Color.secondary.opacity(0.2)],
                             startPoint: .bottom,
                             endPoint: .top

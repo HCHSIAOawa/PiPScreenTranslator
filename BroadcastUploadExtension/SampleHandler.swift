@@ -7,22 +7,29 @@ import QuartzCore
 import ReplayKit
 import Vision
 
-/// ReplayKit Broadcast Upload Extension entry point.
+/// ReplayKit Broadcast Upload Extension entry point supporting BOTH:
+/// 1. **Screen OCR Mode** (`.video`): throttled Vision OCR inside `autoreleasepool` -> UDP `:54321`.
+/// 2. **Muted Video/App Audio Mode** (`.audioApp`): digital internal audio capture (works even
+///    when iPhone is muted / volume at 0%), resampled to 16 kHz mono Int16 PCM -> UDP `:54322`,
+///    with Vision OCR automatically bypassed to save memory & battery.
 ///
-/// Strictly throttles incoming 30–60 fps video frames, runs on-device Vision OCR inside an
-/// `autoreleasepool` to stay comfortably under iOS's 50 MB extension memory limit, pauses
-/// automatically while the Main App is in the foreground (preventing recursive self-OCR),
-/// suppresses status-bar noise & flicker, and sends OCR text over localhost UDP (`127.0.0.1:54321`).
+/// Strictly ignores `.audioMic` so Real Microphone Mode stays completely isolated in the Main App.
 final class SampleHandler: RPBroadcastSampleHandler {
     private let stateLock = NSLock()
+    private let audioLock = NSLock()
+
     private let udpSender = LocalUDPSender(host: SharedConfig.udpHost, port: SharedConfig.udpPort)
+    private let audioSender = LocalAudioUDPSender(host: SharedConfig.udpHost, port: SharedConfig.audioUDPPort)
+    private let audioResampler = AppAudioResampler()
 
     private var lastProcessTime: TimeInterval = 0
     private var lastSettingsSyncTime: TimeInterval = 0
     private var lastPausedSignalTime: TimeInterval = 0
+    private var lastAudioPacketSentTime: TimeInterval = 0
     private var lastRecognizedText: String = ""
     private var isProcessingFrame: Bool = false
     private var isPausedByMainApp: Bool = false
+    private var shouldStreamAppAudio: Bool = false
     private var cachedSettings: OCRSettings = .default
 
     // MARK: - Broadcast Lifecycle
@@ -33,55 +40,120 @@ final class SampleHandler: RPBroadcastSampleHandler {
         lastProcessTime = 0
         lastSettingsSyncTime = now
         lastPausedSignalTime = now
+        lastAudioPacketSentTime = 0
         lastRecognizedText = ""
         isProcessingFrame = false
-        // Pause briefly until the first UDP reply confirms whether the user has left the Main App
+        // Pause OCR briefly until the first UDP reply tells us active mode & foreground state
         isPausedByMainApp = true
+        shouldStreamAppAudio = false
         cachedSettings = .default
         stateLock.unlock()
 
-        sendBroadcastState(active: true, message: "螢幕辨識進行中")
+        audioLock.lock()
+        audioResampler.reset()
+        audioLock.unlock()
+
+        sendBroadcastState(active: true, message: "畫面連線中")
     }
 
     override func broadcastPaused() {
-        sendBroadcastState(active: false, message: "螢幕辨識已暫停")
+        audioSender.stop()
+        sendBroadcastState(active: false, message: "已暫停")
     }
 
     override func broadcastResumed() {
-        sendBroadcastState(active: true, message: "螢幕辨識已恢復")
+        sendBroadcastState(active: true, message: "已恢復")
     }
 
     override func broadcastFinished() {
-        sendBroadcastState(active: false, message: "螢幕辨識已停止")
+        audioSender.stop()
+        audioLock.lock()
+        audioResampler.reset()
+        audioLock.unlock()
+        sendBroadcastState(active: false, message: "已停止")
     }
 
-    // MARK: - Frame Processing
+    // MARK: - Sample Buffer Processing
 
     override func processSampleBuffer(
         _ sampleBuffer: CMSampleBuffer,
         with sampleBufferType: RPSampleBufferType
     ) {
-        guard sampleBufferType == .video else { return }
+        switch sampleBufferType {
+        case .video:
+            handleVideoBuffer(sampleBuffer)
+        case .audioApp:
+            handleAppAudioBuffer(sampleBuffer)
+        case .audioMic:
+            // Intentionally ignored: Real Microphone Mode runs independently in the Main App
+            return
+        @unknown default:
+            return
+        }
+    }
 
+    // MARK: - Internal App Audio Streaming (.audioApp -> 16 kHz Mono PCM -> UDP :54322)
+
+    private func handleAppAudioBuffer(_ sampleBuffer: CMSampleBuffer) {
+        let now = CACurrentMediaTime()
+        var streamEnabled = false
+        var shouldSyncSettings = false
+
+        stateLock.lock()
+        streamEnabled = shouldStreamAppAudio
+        if now - lastSettingsSyncTime >= 1.2 {
+            lastSettingsSyncTime = now
+            shouldSyncSettings = true
+        }
+        stateLock.unlock()
+
+        if shouldSyncSettings {
+            requestSettingsSync()
+        }
+
+        guard streamEnabled else { return }
+
+        autoreleasepool {
+            audioLock.lock()
+            let packets = audioResampler.process(sampleBuffer: sampleBuffer)
+            audioLock.unlock()
+
+            guard !packets.isEmpty else { return }
+            stateLock.lock()
+            lastAudioPacketSentTime = now
+            stateLock.unlock()
+
+            for packet in packets {
+                audioSender.sendAudioFrame(packet)
+            }
+        }
+    }
+
+    // MARK: - Video Frame Processing (.video -> Vision OCR -> UDP :54321)
+
+    private func handleVideoBuffer(_ sampleBuffer: CMSampleBuffer) {
         let now = CACurrentMediaTime()
         var shouldSyncSettings = false
         var paused = false
+        var audioModeActive = false
 
         stateLock.lock()
-        // Auto-release pause if Main App stopped replying for > 3.5s
-        if isPausedByMainApp && (now - lastPausedSignalTime) > 3.5 {
+        // Auto-release OCR pause only if not in media-audio mode and Main App stopped replying > 3.5s
+        if isPausedByMainApp && !shouldStreamAppAudio && (now - lastPausedSignalTime) > 3.5 {
             isPausedByMainApp = false
         }
         paused = isPausedByMainApp
+        audioModeActive = shouldStreamAppAudio
 
-        // Poll settings faster (0.7s) while paused so switching out of Main App resumes immediately
-        let syncInterval: TimeInterval = paused ? 0.7 : 2.0
+        // Poll settings quickly (0.7s) when OCR is paused or audio mode active so mode switches apply immediately
+        let syncInterval: TimeInterval = (paused || audioModeActive) ? 0.7 : 2.0
         if now - lastSettingsSyncTime >= syncInterval {
             lastSettingsSyncTime = now
             shouldSyncSettings = true
         }
 
-        if paused {
+        // Skip Vision OCR completely when paused OR in Media Audio mode (keeps RAM ~12–18 MB)
+        if paused || audioModeActive {
             stateLock.unlock()
             if shouldSyncSettings {
                 requestSettingsSync()
@@ -129,8 +201,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
                   !observations.isEmpty
             else { return }
 
-            // Sort observations in natural reading order (top-to-bottom, then left-to-right).
-            // Vision coordinates have origin at bottom-left, so higher midY = higher on screen.
             let sorted = observations.sorted { lhs, rhs in
                 let yDiff = abs(lhs.boundingBox.midY - rhs.boundingBox.midY)
                 let lineThreshold = max(lhs.boundingBox.height, rhs.boundingBox.height) * 0.5
@@ -141,7 +211,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
 
             let lines = sorted.compactMap { observation -> String? in
-                // Extra safeguard: drop top status-bar region (clock/battery/Dynamic Island)
                 if excludeStatusBar && observation.boundingBox.midY > 0.935 {
                     return nil
                 }
@@ -198,12 +267,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         request.regionOfInterest = settings.effectiveRegionOfInterest
 
         if settings.ocrLanguageCodes.isEmpty {
-            // Auto language detection requires `.accurate` for non-Latin scripts (CJK, etc.)
             request.recognitionLevel = .accurate
             request.automaticallyDetectsLanguage = true
         } else {
-            // Vision's `.fast` model only supports Latin scripts; automatically upgrade to
-            // `.accurate` if any requested language (e.g. ja-JP, ko-KR, zh-Hans) isn't supported in `.fast`.
             if desiredLevel == .fast {
                 let fastSupported = (try? request.supportedRecognitionLanguages()) ?? []
                 let needsAccurate = settings.ocrLanguageCodes.contains { code in
@@ -231,7 +297,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         return CGImagePropertyOrientation(rawValue: attachment.uint32Value) ?? .up
     }
 
-    // MARK: - Localhost UDP IPC (127.0.0.1:54321)
+    // MARK: - Localhost UDP Control IPC (127.0.0.1:54321)
 
     private func sendOCRText(_ text: String) {
         let packet = LocalUDPPacket(
@@ -239,7 +305,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
             text: text,
             active: true,
             statusMessage: "螢幕辨識進行中",
-            memoryMB: currentResidentMemoryMB()
+            memoryMB: currentResidentMemoryMB(),
+            audioStreaming: false
         )
         udpSender.send(packet) { [weak self] remoteSettings in
             self?.applyRemoteSettings(remoteSettings)
@@ -251,7 +318,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
             kind: .state,
             active: active,
             statusMessage: message,
-            memoryMB: currentResidentMemoryMB()
+            memoryMB: currentResidentMemoryMB(),
+            audioStreaming: active ? isRecentlyStreamingAudio() : false
         )
         udpSender.send(packet) { [weak self] remoteSettings in
             self?.applyRemoteSettings(remoteSettings)
@@ -261,26 +329,47 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func requestSettingsSync() {
         let packet = LocalUDPPacket(
             kind: .syncSettings,
-            memoryMB: currentResidentMemoryMB()
+            active: true,
+            memoryMB: currentResidentMemoryMB(),
+            audioStreaming: isRecentlyStreamingAudio()
         )
         udpSender.send(packet) { [weak self] remoteSettings in
             self?.applyRemoteSettings(remoteSettings)
         }
     }
 
+    private func isRecentlyStreamingAudio() -> Bool {
+        let now = CACurrentMediaTime()
+        stateLock.lock()
+        let active = shouldStreamAppAudio && (now - lastAudioPacketSentTime) < 2.0
+        stateLock.unlock()
+        return active
+    }
+
     private func applyRemoteSettings(_ payload: OCRSettingsPayload) {
         let updated = payload.toOCRSettings()
         let now = CACurrentMediaTime()
+        var didDisableAudio = false
+
         stateLock.lock()
         cachedSettings = updated
         isPausedByMainApp = payload.pauseOCR
+        if shouldStreamAppAudio && !payload.streamAppAudio {
+            didDisableAudio = true
+        }
+        shouldStreamAppAudio = payload.streamAppAudio
         if payload.pauseOCR {
             lastPausedSignalTime = now
-            // Reset last recognized text while paused in Main App so switching back
-            // to the target game/app translates the very first frame immediately.
             lastRecognizedText = ""
         }
         stateLock.unlock()
+
+        if didDisableAudio {
+            audioSender.stop()
+            audioLock.lock()
+            audioResampler.reset()
+            audioLock.unlock()
+        }
     }
 
     /// Returns current process resident memory footprint in MiB (useful to verify < 50 MB cap).
