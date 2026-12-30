@@ -18,18 +18,22 @@ final class PiPManager: NSObject, ObservableObject {
     @Published private(set) var isPiPSupported: Bool = false
     @Published private(set) var isPiPPossible: Bool = false
     @Published private(set) var isPiPActive: Bool = false
+    @Published private(set) var liveRenderSize: CGSize = .zero
     @Published private(set) var lastErrorMessage: String?
     @Published var style: PiPStyleSettings {
         didSet {
             style.save()
-            rerenderCurrentContent()
+            scheduleThrottledRerender()
         }
     }
 
     private var pipController: AVPictureInPictureController?
     private var cancellables = Set<AnyCancellable>()
     private var keepAliveTimer: Timer?
-    private var currentTranslatedText: String = "等待螢幕翻譯內容..."
+    private var lastEnqueuedSize: CGSize = .zero
+    private var lastStyleRenderTime: CFTimeInterval = 0
+    private var pendingStyleRenderWork: DispatchWorkItem?
+    private var currentTranslatedText: String = "準備好了，切去別的畫面就會自動翻譯"
     private var currentOriginalText: String?
 
     override init() {
@@ -43,6 +47,7 @@ final class PiPManager: NSObject, ObservableObject {
 
     deinit {
         keepAliveTimer?.invalidate()
+        pendingStyleRenderWork?.cancel()
     }
 
     // MARK: - Public Controls
@@ -60,7 +65,7 @@ final class PiPManager: NSObject, ObservableObject {
         setupAudioSession()
 
         guard isPiPSupported else {
-            lastErrorMessage = "此裝置不支援子母畫面 (PiP)。"
+            lastErrorMessage = "這台裝置不支援懸浮小窗。"
             return
         }
 
@@ -68,12 +73,12 @@ final class PiPManager: NSObject, ObservableObject {
         rerenderCurrentContent()
 
         guard let pipController else {
-            lastErrorMessage = "PiP 控制器尚未初始化。"
+            lastErrorMessage = "小窗尚未準備好，請稍後再試。"
             return
         }
 
         if !pipController.isPictureInPicturePossible {
-            lastErrorMessage = "PiP 尚未就緒，請確認預覽畫面已顯示並稍後再試。"
+            lastErrorMessage = "小窗還沒準備好，請稍等一秒再按一次。"
             return
         }
 
@@ -98,9 +103,45 @@ final class PiPManager: NSObject, ObservableObject {
         enqueueFrame(translated: message, original: nil)
     }
 
+    /// Updates the floating window shape ratio continuously (smoothly throttled during drag).
+    func setAspectRatio(_ ratio: Double) {
+        let clamped = min(max(ratio, PiPStyleSettings.minAspectRatio), PiPStyleSettings.maxAspectRatio)
+        guard abs(style.aspectRatio - clamped) > 0.005 else { return }
+        style.aspectRatio = clamped
+    }
+
+    /// Forces an immediate final crisp frame after a resize drag ends.
+    func commitStyleRerender() {
+        pendingStyleRenderWork?.cancel()
+        pendingStyleRenderWork = nil
+        rerenderCurrentContent()
+    }
+
     /// Re-enqueues the latest frame (called when the host view lays out or foregrounds).
     func rerenderCurrentContent() {
         enqueueFrame(translated: currentTranslatedText, original: currentOriginalText)
+    }
+
+    private func scheduleThrottledRerender() {
+        let now = CACurrentMediaTime()
+        let minInterval: CFTimeInterval = 0.075 // ~13 fps live PiP morphing while dragging
+        let elapsed = now - lastStyleRenderTime
+
+        pendingStyleRenderWork?.cancel()
+        if elapsed >= minInterval {
+            lastStyleRenderTime = now
+            rerenderCurrentContent()
+        } else {
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.lastStyleRenderTime = CACurrentMediaTime()
+                    self.rerenderCurrentContent()
+                }
+            }
+            pendingStyleRenderWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + (minInterval - elapsed), execute: work)
+        }
     }
 
     // MARK: - Setup
@@ -171,7 +212,7 @@ final class PiPManager: NSObject, ObservableObject {
     // MARK: - Frame Rendering
 
     private func enqueueFrame(translated: String, original: String?) {
-        let size = style.aspectPreset.renderSize
+        let size = style.effectiveRenderSize
         guard let sampleBuffer = createSampleBuffer(
             translated: translated,
             original: style.showBilingual ? original : nil,
@@ -182,9 +223,11 @@ final class PiPManager: NSObject, ObservableObject {
         }
 
         let renderer = displayLayer.sampleBufferRenderer
-        if renderer.status == .failed {
+        // Flushing when pixel dimensions change causes iOS PiP to immediately resize to the new aspect ratio.
+        if renderer.status == .failed || (lastEnqueuedSize != .zero && lastEnqueuedSize != size) {
             renderer.flush()
         }
+        lastEnqueuedSize = size
         renderer.enqueue(sampleBuffer)
     }
 
@@ -310,8 +353,8 @@ final class PiPManager: NSObject, ObservableObject {
         in rect: CGRect,
         style: PiPStyleSettings
     ) {
-        let horizontalPadding: CGFloat = 28
-        let verticalPadding: CGFloat = 18
+        let horizontalPadding: CGFloat = max(20, rect.width * 0.04)
+        let verticalPadding: CGFloat = max(16, rect.height * 0.06)
         var availableRect = rect.insetBy(dx: horizontalPadding, dy: verticalPadding)
 
         // Optional single-line original OCR text header in bilingual mode
@@ -429,7 +472,19 @@ extension PiPManager: AVPictureInPictureSampleBufferPlaybackDelegate {
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
         didTransitionToRenderSize newRenderSize: CMVideoDimensions
-    ) {}
+    ) {
+        let updatedSize = CGSize(
+            width: CGFloat(newRenderSize.width),
+            height: CGFloat(newRenderSize.height)
+        )
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.liveRenderSize = updatedSize
+            if self.isPiPActive {
+                self.rerenderCurrentContent()
+            }
+        }
+    }
 
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
@@ -459,7 +514,7 @@ extension PiPManager: AVPictureInPictureControllerDelegate {
     ) {
         Task { @MainActor [weak self] in
             self?.isPiPActive = false
-            self?.lastErrorMessage = "無法啟動 PiP：\(error.localizedDescription)"
+            self?.lastErrorMessage = "小窗開啟失敗：\(error.localizedDescription)"
             self?.stopKeepAliveTimer()
         }
     }

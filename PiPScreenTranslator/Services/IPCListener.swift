@@ -170,8 +170,9 @@ final class IPCListener: ObservableObject {
     private let receiver = LocalOCRReceiver()
 
     private var recentPiPOutputs: [String] = [
-        "等待螢幕翻譯內容...",
-        "等待語音辨識內容...",
+        "準備好了，切去別的畫面就會自動翻譯",
+        "螢幕翻譯已就緒",
+        "語音翻譯已就緒",
         "翻譯失敗"
     ]
     private var lastFilteredOCRText: String = ""

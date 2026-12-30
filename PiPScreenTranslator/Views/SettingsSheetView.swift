@@ -12,15 +12,15 @@ struct SettingsSheetView: View {
     var body: some View {
         NavigationStack {
             Form {
+                pipAppearanceSection
                 voiceSettingsSection
                 ocrPerformanceSection
                 roiSection
-                pipAppearanceSection
                 diagnosticsSection
             }
             .scrollContentBackground(.hidden)
-            .background(LiquidGlassBackdrop(mode: activeMode))
-            .navigationTitle("翻譯與辨識設定")
+            .background { LiquidGlassBackdrop(mode: activeMode) }
+            .navigationTitle("更多設定")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -35,15 +35,73 @@ struct SettingsSheetView: View {
         }
     }
 
+    // MARK: - Floating Window Style & Free Size
+
+    private var pipAppearanceSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("小窗形狀（自由調整寬高）")
+                    Spacer()
+                    Text(aspectDescription(pipManager.style.aspectRatio))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Slider(
+                    value: Binding(
+                        get: { pipManager.style.aspectRatio },
+                        set: { pipManager.setAspectRatio($0) }
+                    ),
+                    in: PiPStyleSettings.minAspectRatio...PiPStyleSettings.maxAspectRatio,
+                    step: 0.05
+                ) { editing in
+                    if !editing {
+                        pipManager.commitStyleRerender()
+                    }
+                }
+                HStack {
+                    Text("比較高（方塊）")
+                    Spacer()
+                    Text("比較扁（字幕條）")
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("字幕字體大小")
+                    Spacer()
+                    Text("\(Int(pipManager.style.maxFontSize)) pt")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Slider(value: $pipManager.style.maxFontSize, in: 20...52, step: 2)
+            }
+
+            Picker("小窗配色", selection: $pipManager.style.theme) {
+                ForEach(PiPColorTheme.allCases) { theme in
+                    Text(theme.displayName).tag(theme)
+                }
+            }
+
+            Toggle("同時顯示原文和翻譯", isOn: $pipManager.style.showBilingual)
+        } header: {
+            Text("懸浮小窗樣式")
+        } footer: {
+            Text("小窗打開後，隨時可用「兩指捏合」隨意放大縮小，或「點兩下」快速切換大小；這裡的滑桿則可以改變小窗的寬高形狀。")
+        }
+    }
+
     // MARK: - Voice Recognition Settings
 
     private var voiceSettingsSection: some View {
         Section {
-            Toggle("優先使用本機離線語音模型", isOn: $speechManager.preferOnDeviceOnly)
+            Toggle("盡量用手機離線辨識", isOn: $speechManager.preferOnDeviceOnly)
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("停頓自動送出翻譯")
+                    Text("講完停頓多久送出翻譯")
                     Spacer()
                     Text(String(format: "%.1f 秒", speechManager.silenceCommitSeconds))
                         .foregroundStyle(.secondary)
@@ -55,29 +113,29 @@ struct SettingsSheetView: View {
             let localeID = translationController.sourceLanguage.speechLocaleIdentifier
             let offlineSupported = speechManager.supportsOfflineSpeech(for: localeID)
             HStack {
-                Text("目前語系離線語音狀態 (\(localeID))")
+                Text("目前語言離線收音")
                     .font(.subheadline)
                 Spacer()
-                Text(offlineSupported ? "本機離線支援" : "系統預設模式")
+                Text(offlineSupported ? "支援離線" : "使用系統收音")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(offlineSupported ? .green : .secondary)
             }
         } header: {
-            Text("語音辨識模式 (Speech)")
+            Text("語音翻譯設定")
         } footer: {
-            Text("語音辨識與螢幕辨識完全分開運作。系統每 45 秒會無縫自動續接辨識工作，突破 iOS 單次 1 分鐘限制。")
+            Text("語音翻譯會自動接力收音，長對話也不會中斷。")
         }
     }
 
-    // MARK: - OCR Performance
+    // MARK: - Screen Reading Speed & Stability
 
     private var ocrPerformanceSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("抽幀間隔")
+                    Text("多久讀一次畫面")
                     Spacer()
-                    Text(String(format: "%.1f 秒", translationController.ocrSettings.captureInterval))
+                    Text(String(format: "每 %.1f 秒", translationController.ocrSettings.captureInterval))
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
@@ -95,7 +153,7 @@ struct SettingsSheetView: View {
                 )
             }
 
-            Picker("辨識精準度", selection: Binding(
+            Picker("辨識方式", selection: Binding(
                 get: { translationController.ocrSettings.recognitionMode },
                 set: { newMode in
                     var updated = translationController.ocrSettings
@@ -110,7 +168,7 @@ struct SettingsSheetView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("防閃爍相似度門檻")
+                    Text("文字差不多時略過（防閃爍）")
                     Spacer()
                     Text("\(Int((translationController.ocrSettings.similarityThreshold * 100).rounded()))%")
                         .foregroundStyle(.secondary)
@@ -130,17 +188,17 @@ struct SettingsSheetView: View {
                 )
             }
         } header: {
-            Text("螢幕辨識引擎 (Vision OCR)")
+            Text("螢幕翻譯速度與穩定度")
         } footer: {
-            Text("日文／韓文／中文會自動切換至精準模型以確保字元辨識正確。相似度高於門檻的微幅雜訊將自動忽略，避免子母畫面閃爍。")
+            Text("讀太快會比較耗電，一般維持 0.8 秒最剛好；文字幾乎沒變時會自動略過，避免字幕一直閃。")
         }
     }
 
-    // MARK: - Region of Interest
+    // MARK: - Screen Capture Region
 
     private var roiSection: some View {
         Section {
-            Picker("預設範圍", selection: Binding(
+            Picker("翻譯範圍", selection: Binding(
                 get: { translationController.ocrSettings.roiPreset },
                 set: { newPreset in
                     var updated = translationController.ocrSettings
@@ -157,92 +215,70 @@ struct SettingsSheetView: View {
 
             if translationController.ocrSettings.roiPreset == .custom {
                 roiSlider(
-                    title: "左邊界 (X)",
+                    title: "左邊距離",
                     value: customROIBinding(\.origin.x),
                     range: 0.0...0.80
                 )
                 roiSlider(
-                    title: "下邊界 (Vision Y)",
+                    title: "底部距離",
                     value: customROIBinding(\.origin.y),
                     range: 0.0...0.80
                 )
                 roiSlider(
-                    title: "寬度 (Width)",
+                    title: "區域寬度",
                     value: customROIBinding(\.size.width),
                     range: 0.15...1.0
                 )
                 roiSlider(
-                    title: "高度 (Height)",
+                    title: "區域高度",
                     value: customROIBinding(\.size.height),
                     range: 0.10...1.0
                 )
             }
         } header: {
-            Text("螢幕辨識區域 (ROI)")
+            Text("只讀畫面哪一塊")
         } footer: {
-            Text("只掃描字幕或對話框區域可減少背景干擾、加快辨識並降低擴充功能記憶體用量。")
+            Text("只框字幕區或對話框，翻譯會更快更準，也不容易誤讀旁邊的雜字。")
         }
     }
 
-    // MARK: - PiP Appearance
-
-    private var pipAppearanceSection: some View {
-        Section("子母畫面 (PiP) 外觀") {
-            Picker("視窗比例", selection: $pipManager.style.aspectPreset) {
-                ForEach(PiPAspectPreset.allCases) { preset in
-                    Text(preset.displayName).tag(preset)
-                }
-            }
-
-            Picker("字幕配色", selection: $pipManager.style.theme) {
-                ForEach(PiPColorTheme.allCases) { theme in
-                    Text(theme.displayName).tag(theme)
-                }
-            }
-
-            Toggle("雙語顯示（同時顯示原文與譯文）", isOn: $pipManager.style.showBilingual)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("最大字體大小")
-                    Spacer()
-                    Text("\(Int(pipManager.style.maxFontSize)) pt")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                Slider(value: $pipManager.style.maxFontSize, in: 20...48, step: 2)
-            }
-        }
-    }
-
-    // MARK: - Localhost UDP Diagnostics
+    // MARK: - Advanced Status (Technical Diagnostics tucked away here)
 
     private var diagnosticsSection: some View {
         Section {
             diagnosticRow(
-                title: "本機 UDP 通道",
-                value: "\(SharedConfig.udpHost):\(SharedConfig.udpPort)"
-            )
-            diagnosticRow(
-                title: "UDP 監聽狀態",
+                title: "畫面傳輸狀態",
                 value: ipcListener.isUDPListening
-                    ? "監聽中（免 App Group 權限）"
+                    ? "正常運作中（本機連線）"
                     : (ipcListener.listenerErrorMessage ?? "啟動中")
             )
             diagnosticRow(
-                title: "累計接收封包數",
-                value: "\(ipcListener.receivedPacketCount) 筆"
+                title: "已收到畫面文字次數",
+                value: "\(ipcListener.receivedPacketCount) 次"
             )
-            diagnosticRow(title: "主 App Bundle ID", value: Bundle.main.bundleIdentifier ?? "未知")
-            diagnosticRow(title: "Extension Bundle ID", value: SharedConfig.resolveBroadcastExtensionBundleID())
+            if ipcListener.extensionMemoryMB > 0 {
+                diagnosticRow(
+                    title: "螢幕讀取記憶體用量",
+                    value: String(format: "%.1f MB", ipcListener.extensionMemoryMB)
+                )
+            }
+            diagnosticRow(title: "主程式識別碼", value: Bundle.main.bundleIdentifier ?? "未知")
+            diagnosticRow(title: "錄影模組識別碼", value: SharedConfig.resolveBroadcastExtensionBundleID())
         } header: {
-            Text("跨行程 UDP 通訊診斷")
+            Text("進階狀態（除錯用）")
         } footer: {
-            Text("螢幕辨識模式透過裝置內部 127.0.0.1:54321 UDP 傳輸，完全不依賴 App Group 權限；語音辨識模式則直接在主 App 內離線運算。")
+            Text("完全在本機運作，不需要網路也不需要額外權限。")
         }
     }
 
     // MARK: - Helpers
+
+    private func aspectDescription(_ ratio: Double) -> String {
+        if let preset = PiPAspectPreset.nearest(to: ratio) {
+            return "\(preset.displayName) (\(String(format: "%.1f:1", ratio)))"
+        }
+        return String(format: "%.1f : 1", ratio)
+    }
 
     private func customROIBinding(_ keyPath: WritableKeyPath<CGRect, CGFloat>) -> Binding<Double> {
         Binding(
@@ -274,33 +310,32 @@ struct SettingsSheetView: View {
             Spacer()
             GeometryReader { geo in
                 ZStack(alignment: .topLeading) {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(.thinMaterial)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
                                 .strokeBorder(Color.white.opacity(0.32), lineWidth: 1.5)
                         )
 
-                    // Convert Vision bottom-left origin to SwiftUI top-left origin
                     let boxW = geo.size.width * rect.width
                     let boxH = geo.size.height * rect.height
                     let boxX = geo.size.width * rect.minX
                     let boxY = geo.size.height * (1.0 - rect.maxY)
 
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.accentColor.opacity(0.30))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(Color.accentColor, lineWidth: 2)
                         )
                         .frame(width: boxW, height: boxH)
                         .offset(x: boxX, y: boxY)
                 }
             }
-            .frame(width: 98, height: 184)
+            .frame(width: 92, height: 172)
             Spacer()
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 4)
     }
 
     private func diagnosticRow(title: String, value: String) -> some View {

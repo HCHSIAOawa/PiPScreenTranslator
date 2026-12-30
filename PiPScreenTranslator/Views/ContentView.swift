@@ -9,6 +9,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @Namespace private var modeGlassNamespace
+    @Namespace private var shapeGlassNamespace
     @Namespace private var roiGlassNamespace
 
     @State private var activeMode: TranslationInputMode = .screen
@@ -16,13 +17,13 @@ struct ContentView: View {
     @State private var broadcastTriggerToken = 0
     @State private var customTestInput = ""
     @State private var copiedRecordID: UUID?
+    @State private var dragStartRatio: Double?
 
     private var extensionBundleID: String {
         SharedConfig.resolveBroadcastExtensionBundleID()
     }
 
     /// Spoken locale used by `SFSpeechRecognizer` in Voice Mode.
-    /// If the user selected Auto-Detect in Screen Mode, defaults cleanly to English (`en-US`).
     private var effectiveVoiceLanguage: LanguageOption {
         translationController.sourceLanguage.isAutoDetect
             ? .english
@@ -31,42 +32,39 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                LiquidGlassBackdrop(mode: activeMode)
+            ScrollView {
+                VStack(spacing: 14) {
+                    modeSwitcherBar
+                    pipPreviewCard
+                    languageSelectionCard
 
-                ScrollView {
-                    VStack(spacing: 18) {
-                        modeSwitcherBar
-                        pipPreviewCard
-                        languageSelectionCard
-
-                        if activeMode == .screen {
-                            screenModeSection
-                                .transition(.asymmetric(
-                                    insertion: .opacity.combined(with: .move(edge: .leading)),
-                                    removal: .opacity
-                                ))
-                        } else {
-                            voiceModeSection
-                                .transition(.asymmetric(
-                                    insertion: .opacity.combined(with: .move(edge: .trailing)),
-                                    removal: .opacity
-                                ))
-                        }
-
-                        liveOutputCard
-
-                        if !translationController.history.isEmpty {
-                            historyCard
-                        }
+                    if activeMode == .screen {
+                        screenModeSection
+                            .transition(.asymmetric(
+                                insertion: .opacity.combined(with: .move(edge: .leading)),
+                                removal: .opacity
+                            ))
+                    } else {
+                        voiceModeSection
+                            .transition(.asymmetric(
+                                insertion: .opacity.combined(with: .move(edge: .trailing)),
+                                removal: .opacity
+                            ))
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 28)
+
+                    liveOutputCard
+
+                    if !translationController.history.isEmpty {
+                        historyCard
+                    }
                 }
-                .scrollIndicators(.hidden)
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 24)
             }
-            .navigationTitle("離線 PiP 翻譯")
+            .scrollIndicators(.hidden)
+            .background { LiquidGlassBackdrop(mode: activeMode) }
+            .navigationTitle("懸浮翻譯")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -76,7 +74,7 @@ struct ContentView: View {
                         Image(systemName: "slider.horizontal.3")
                             .font(.body.weight(.semibold))
                     }
-                    .accessibilityLabel("設定與診斷")
+                    .accessibilityLabel("更多設定")
                 }
             }
             .sheet(isPresented: $showSettings) {
@@ -131,30 +129,29 @@ struct ContentView: View {
                 speechManager.stopListening()
             }
             ipcListener.setScreenModeActive(true)
-            pipManager.updateStatus("螢幕辨識模式已就緒")
+            pipManager.updateStatus("螢幕翻譯已就緒")
         case .voice:
             ipcListener.setScreenModeActive(false)
-            // Voice recognition requires an explicit spoken language (cannot use nil auto-detect)
             if translationController.sourceLanguage.isAutoDetect {
                 translationController.sourceLanguage = .english
             }
-            pipManager.updateStatus("語音辨識模式已就緒")
+            pipManager.updateStatus("語音翻譯已就緒")
         }
     }
 
-    // MARK: - 0. Floating Liquid Glass Mode Switcher (Screen vs Voice)
+    // MARK: - 0. Compact Floating Liquid Glass Mode Switcher
 
     private var modeSwitcherBar: some View {
-        AdaptiveGlassGroup(spacing: 10) {
-            HStack(spacing: 10) {
+        AdaptiveGlassGroup(spacing: 8) {
+            HStack(spacing: 8) {
                 ForEach(TranslationInputMode.allCases) { mode in
                     let isSelected = (activeMode == mode)
                     Button {
-                        withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.84)) {
                             activeMode = mode
                         }
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             Image(systemName: mode.systemImage)
                                 .font(.subheadline.weight(.semibold))
                             Text(mode.title)
@@ -162,8 +159,8 @@ struct ContentView: View {
                         }
                         .foregroundStyle(isSelected ? .white : .primary)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
-                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .padding(.horizontal, 12)
                         .interactiveLiquidGlassCapsule(
                             tint: isSelected ? mode.accentColor : nil
                         )
@@ -175,82 +172,137 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 1. Live PiP Preview Card (Frosted Glass)
+    // MARK: - 1. Live Resizable Floating Window Preview Card
 
     private var pipPreviewCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 11) {
             HStack {
-                Label("子母畫面即時預覽", systemImage: "pip.fill")
-                    .font(.headline)
+                Label("小窗預覽", systemImage: "pip.fill")
+                    .font(.subheadline.weight(.semibold))
                 Spacer()
                 statusBadge(
-                    text: pipManager.isPiPActive ? "PiP 運作中" : "待機",
+                    text: pipManager.isPiPActive ? "小窗開啟中" : "未開啟",
                     color: pipManager.isPiPActive ? .green : .secondary
                 )
             }
 
-            let ratio = pipManager.style.aspectPreset.renderSize.width
-                / pipManager.style.aspectPreset.renderSize.height
-
-            PiPLayerView(displayLayer: pipManager.displayLayer) {
-                pipManager.rerenderCurrentContent()
+            // Live preview box whose border & drag handle hug the exact dynamic PiP aspect ratio
+            let ratio = CGFloat(pipManager.style.aspectRatio)
+            ZStack {
+                PiPLayerView(displayLayer: pipManager.displayLayer) {
+                    pipManager.rerenderCurrentContent()
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+                )
+                .overlay(alignment: .bottomTrailing) {
+                    resizeCornerHandle
+                }
+                .aspectRatio(ratio, contentMode: .fit)
             }
-            .aspectRatio(ratio, contentMode: .fit)
-            .frame(maxWidth: .infinity, maxHeight: 152)
-            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
-            )
+            .frame(maxWidth: .infinity, minHeight: 78, maxHeight: 130)
 
-            // Mode-aware live telemetry pills
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if activeMode == .screen {
-                        telemetryPill(
-                            icon: ipcListener.isBroadcastActive ? "record.circle.fill" : "record.circle",
-                            text: ipcListener.isBroadcastActive ? "螢幕錄影中" : "未錄影",
-                            tint: ipcListener.isBroadcastActive ? .red : .secondary
-                        )
-
-                        telemetryPill(
-                            icon: ipcListener.isUDPListening ? "bolt.horizontal.circle.fill" : "exclamationmark.triangle.fill",
-                            text: ipcListener.isUDPListening ? "UDP :\(SharedConfig.udpPort) 就緒" : "UDP 啟動中",
-                            tint: ipcListener.isUDPListening ? .green : .orange
-                        )
-
-                        if ipcListener.extensionMemoryMB > 0 {
-                            telemetryPill(
-                                icon: "memorychip",
-                                text: String(format: "%.1f MB", ipcListener.extensionMemoryMB),
-                                tint: ipcListener.extensionMemoryMB < 38 ? .blue : .orange
-                            )
+            // Free floating-window shape & size controls
+            VStack(spacing: 8) {
+                AdaptiveGlassGroup(spacing: 6) {
+                    HStack(spacing: 6) {
+                        ForEach(PiPAspectPreset.allCases) { preset in
+                            let selected = pipManager.style.matchedPreset == preset
+                            Button {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                                    pipManager.setAspectRatio(preset.aspectRatio)
+                                }
+                                pipManager.commitStyleRerender()
+                            } label: {
+                                Text(preset.displayName)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? .white : .primary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .interactiveLiquidGlassCapsule(
+                                        tint: selected ? activeMode.accentColor : nil
+                                    )
+                                    .adaptiveGlassID(preset.id, in: shapeGlassNamespace)
+                            }
+                            .buttonStyle(.plain)
                         }
-                    } else {
-                        telemetryPill(
-                            icon: speechManager.isListening ? "mic.fill" : "mic.slash",
-                            text: speechManager.isListening ? "麥克風收音中" : "語音待機",
-                            tint: speechManager.isListening ? .pink : .secondary
-                        )
-
-                        let offlineReady = speechManager.supportsOfflineSpeech(
-                            for: effectiveVoiceLanguage.speechLocaleIdentifier
-                        )
-                        telemetryPill(
-                            icon: offlineReady ? "iphone.radiowaves.left.and.right" : "cloud",
-                            text: offlineReady ? "支援本機離線語音" : "系統語音辨識",
-                            tint: offlineReady ? .green : .blue
-                        )
                     }
                 }
+
+                HStack(spacing: 8) {
+                    Text("較高")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    Slider(
+                        value: Binding(
+                            get: { pipManager.style.aspectRatio },
+                            set: { pipManager.setAspectRatio($0) }
+                        ),
+                        in: PiPStyleSettings.minAspectRatio...PiPStyleSettings.maxAspectRatio,
+                        step: 0.05
+                    ) { editing in
+                        if !editing {
+                            pipManager.commitStyleRerender()
+                        }
+                    }
+                    .tint(activeMode.accentColor)
+
+                    Text("較扁")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .frostedWell(cornerRadius: 14)
             }
+
+            // Plain status pills
+            HStack(spacing: 8) {
+                if activeMode == .screen {
+                    telemetryPill(
+                        icon: ipcListener.isBroadcastActive ? "record.circle.fill" : "record.circle",
+                        text: ipcListener.isBroadcastActive ? "讀取畫面中" : "未開始讀畫面",
+                        tint: ipcListener.isBroadcastActive ? .red : .secondary
+                    )
+
+                    telemetryPill(
+                        icon: ipcListener.isUDPListening ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                        text: ipcListener.isUDPListening ? "本機連線正常" : "連線準備中",
+                        tint: ipcListener.isUDPListening ? .green : .orange
+                    )
+                } else {
+                    telemetryPill(
+                        icon: speechManager.isListening ? "mic.fill" : "mic.slash",
+                        text: speechManager.isListening ? "正在聽語音" : "未收音",
+                        tint: speechManager.isListening ? .pink : .secondary
+                    )
+
+                    let offlineReady = speechManager.supportsOfflineSpeech(
+                        for: effectiveVoiceLanguage.speechLocaleIdentifier
+                    )
+                    telemetryPill(
+                        icon: offlineReady ? "iphone.radiowaves.left.and.right" : "waveform",
+                        text: offlineReady ? "可離線收音" : "系統收音",
+                        tint: offlineReady ? .green : .blue
+                    )
+                }
+                Spacer(minLength: 0)
+            }
+
+            Text("小窗打開後，雙指捏合就能隨意放大縮小，點兩下也能切換大小；拖拉右下角或滑桿可即時改形狀。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             if activeMode == .screen,
                ipcListener.isBroadcastActive,
                ipcListener.isMainAppInForeground
             {
                 Label(
-                    "主 App 在前景時會自動暫停螢幕 OCR（防遞迴）；切到遊戲或影片 App 即刻開始即時翻譯。",
+                    "切到遊戲或影片畫面後，就會自動開始翻譯。",
                     systemImage: "info.circle.fill"
                 )
                 .font(.caption)
@@ -258,7 +310,7 @@ struct ContentView: View {
             }
 
             if activeMode == .screen, let listenerError = ipcListener.listenerErrorMessage {
-                Text("本機 UDP 監聽失敗：\(listenerError)。若系統跳出區域網路權限提示，請點選「允許」。")
+                Text("本機連線異常：\(listenerError)。如果跳出區域網路權限提示，請點「允許」。")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
@@ -269,29 +321,56 @@ struct ContentView: View {
                     .foregroundStyle(.red)
             }
         }
-        .frostedCard(cornerRadius: 28)
+        .frostedCard(cornerRadius: 24)
     }
 
-    // MARK: - 2. Language Pair & Offline Pack Card
+    /// Bottom-right interactive Liquid Glass corner grip that reshapes the preview & live PiP window on drag.
+    private var resizeCornerHandle: some View {
+        Image(systemName: "arrow.up.left.and.arrow.down.right")
+            .font(.system(size: 11, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: 28, height: 28)
+            .interactiveLiquidGlassCircle(tint: activeMode.accentColor)
+            .padding(6)
+            .contentShape(Rectangle().inset(by: -8))
+            .accessibilityLabel("拖拉調整小窗形狀")
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 2)
+                    .onChanged { value in
+                        let start = dragStartRatio ?? pipManager.style.aspectRatio
+                        if dragStartRatio == nil {
+                            dragStartRatio = start
+                        }
+                        // Drag right or up -> wider subtitle bar; drag left or down -> taller box
+                        let delta = Double((value.translation.width - value.translation.height) / 140.0)
+                        pipManager.setAspectRatio(start + delta)
+                    }
+                    .onEnded { _ in
+                        dragStartRatio = nil
+                        pipManager.commitStyleRerender()
+                    }
+            )
+    }
+
+    // MARK: - 2. Language Pair Card
 
     private var languageSelectionCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label(activeMode == .voice ? "語音與翻譯語言" : "離線翻譯語言", systemImage: "globe")
-                    .font(.headline)
+                Label("翻譯語言", systemImage: "globe")
+                    .font(.subheadline.weight(.semibold))
                 Spacer()
-                if activeMode == .voice {
-                    Text(effectiveVoiceLanguage.speechLocaleIdentifier)
-                        .font(.caption2.monospaced())
+                HStack(spacing: 4) {
+                    Image(systemName: packStatusIcon)
+                        .foregroundStyle(packStatusColor)
+                    Text(translationController.packStatus.label)
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(.thinMaterial))
                 }
+                .font(.caption)
             }
 
-            AdaptiveGlassGroup(spacing: 10) {
-                HStack(spacing: 10) {
+            AdaptiveGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
                     Menu {
                         ForEach(activeMode == .voice ? LanguageOption.allTargets : LanguageOption.allSources) { lang in
                             Button {
@@ -306,12 +385,12 @@ struct ContentView: View {
                         }
                     } label: {
                         languageButtonLabel(
-                            title: activeMode == .voice ? "聆聽語音" : "來源文字",
+                            title: activeMode == .voice ? "聽什麼語言" : "畫面語言",
                             value: (activeMode == .voice
                                 ? effectiveVoiceLanguage.displayName
                                 : translationController.sourceLanguage.displayName)
                         )
-                        .interactiveLiquidGlassRect(cornerRadius: 22)
+                        .interactiveLiquidGlassRect(cornerRadius: 18)
                     }
                     .buttonStyle(.plain)
 
@@ -321,15 +400,15 @@ struct ContentView: View {
                         }
                     } label: {
                         Image(systemName: "arrow.left.arrow.right")
-                            .font(.body.weight(.semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                            .frame(width: 44, height: 44)
+                            .frame(width: 38, height: 38)
                             .interactiveLiquidGlassCircle()
                     }
                     .buttonStyle(.plain)
                     .disabled(translationController.sourceLanguage.isAutoDetect)
-                    .opacity(translationController.sourceLanguage.isAutoDetect ? 0.45 : 1.0)
-                    .accessibilityLabel("交換來源與目標語言")
+                    .opacity(translationController.sourceLanguage.isAutoDetect ? 0.4 : 1.0)
+                    .accessibilityLabel("互換語言")
 
                     Menu {
                         ForEach(LanguageOption.allTargets) { lang in
@@ -345,36 +424,27 @@ struct ContentView: View {
                         }
                     } label: {
                         languageButtonLabel(
-                            title: "目標譯文",
+                            title: "翻成什麼",
                             value: translationController.targetLanguage.displayName
                         )
-                        .interactiveLiquidGlassRect(cornerRadius: 22)
+                        .interactiveLiquidGlassRect(cornerRadius: 18)
                     }
                     .buttonStyle(.plain)
                 }
             }
 
-            // Offline language pack status & pre-download Liquid Glass trigger
-            HStack(spacing: 8) {
-                Image(systemName: packStatusIcon)
-                    .foregroundStyle(packStatusColor)
-                Text(translationController.packStatus.label)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if translationController.packStatus == .needsDownload {
-                    Button {
-                        translationController.requestOfflinePackDownload()
-                    } label: {
-                        Text("下載語言包")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .interactiveLiquidGlassCapsule(tint: .orange)
-                    }
-                    .buttonStyle(.plain)
+            if translationController.packStatus == .needsDownload {
+                Button {
+                    translationController.requestOfflinePackDownload()
+                } label: {
+                    Label("點此下載離線語言包（免網路也能翻）", systemImage: "icloud.and.arrow.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .interactiveLiquidGlassCapsule(tint: .orange)
                 }
+                .buttonStyle(.plain)
             }
 
             if let error = translationController.lastErrorMessage {
@@ -383,52 +453,51 @@ struct ContentView: View {
                     .foregroundStyle(.red)
             }
         }
-        .frostedCard(cornerRadius: 28)
+        .frostedCard(cornerRadius: 24)
     }
 
-    // MARK: - 3A. Screen OCR Mode Controls (Completely Separated)
+    // MARK: - 3A. Screen Mode Controls (Separated)
 
     private var screenModeSection: some View {
-        VStack(spacing: 18) {
-            VStack(alignment: .leading, spacing: 14) {
-                Label("螢幕辨識啟動步驟", systemImage: "rectangle.dashed.badge.record")
-                    .font(.headline)
+        VStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 11) {
+                Label("開始翻譯螢幕", systemImage: "rectangle.dashed.badge.record")
+                    .font(.subheadline.weight(.semibold))
 
-                AdaptiveGlassGroup(spacing: 12) {
-                    VStack(spacing: 12) {
+                AdaptiveGlassGroup(spacing: 10) {
+                    VStack(spacing: 10) {
                         pipActionButton(stepPrefix: "1.")
 
-                        // Step 2: ReplayKit Screen Broadcast
-                        HStack(spacing: 12) {
+                        HStack(spacing: 10) {
                             Button {
                                 broadcastTriggerToken += 1
                             } label: {
-                                HStack(spacing: 12) {
+                                HStack(spacing: 11) {
                                     Image(systemName: ipcListener.isBroadcastActive ? "stop.circle.fill" : "sparkles.tv.fill")
-                                        .font(.title2.weight(.semibold))
+                                        .font(.title3.weight(.semibold))
                                         .foregroundStyle(ipcListener.isBroadcastActive ? .red : .blue)
-                                        .frame(width: 46, height: 46)
+                                        .frame(width: 40, height: 40)
                                         .background(
                                             Circle().fill(
                                                 (ipcListener.isBroadcastActive ? Color.red : Color.blue).opacity(0.16)
                                             )
                                         )
 
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(ipcListener.isBroadcastActive ? "2. 停止螢幕畫面辨識" : "2. 開始螢幕畫面翻譯")
-                                            .font(.body.weight(.semibold))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(ipcListener.isBroadcastActive ? "2. 停止讀畫面" : "2. 開始讀畫面")
+                                            .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(.primary)
-                                        Text("點擊此卡或右側按鈕 → 選「開始直播」，切到遊戲即翻")
-                                            .font(.caption)
+                                        Text("點一下選「開始直播」，切去遊戲就能翻")
+                                            .font(.caption2)
                                             .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
-                                    Spacer(minLength: 4)
+                                    Spacer(minLength: 2)
                                 }
-                                .padding(.vertical, 14)
-                                .padding(.leading, 14)
-                                .padding(.trailing, 6)
+                                .padding(.vertical, 12)
+                                .padding(.horizontal, 12)
                                 .interactiveLiquidGlassRect(
-                                    cornerRadius: 24,
+                                    cornerRadius: 20,
                                     tint: ipcListener.isBroadcastActive ? .red.opacity(0.28) : nil
                                 )
                             }
@@ -438,7 +507,7 @@ struct ContentView: View {
                                 preferredExtension: extensionBundleID,
                                 triggerToken: $broadcastTriggerToken
                             )
-                            .frame(width: 54, height: 54)
+                            .frame(width: 48, height: 48)
                             .interactiveLiquidGlassCircle(
                                 tint: ipcListener.isBroadcastActive ? .red : .blue
                             )
@@ -446,123 +515,122 @@ struct ContentView: View {
                     }
                 }
             }
-            .frostedCard(cornerRadius: 28)
+            .frostedCard(cornerRadius: 24)
 
             quickROICard
         }
     }
 
-    // MARK: - 3B. Voice Speech Recognition Mode Controls (Completely Separated)
+    // MARK: - 3B. Voice Mode Controls (Separated)
 
     private var voiceModeSection: some View {
-        VStack(spacing: 18) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Label("語音即時翻譯", systemImage: "waveform.and.mic")
-                        .font(.headline)
-                    Spacer()
-                    if speechManager.isListening {
-                        statusBadge(
-                            text: speechManager.isUsingOnDeviceModel ? "離線收音中" : "收音中",
-                            color: .pink
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Label("開始語音翻譯", systemImage: "waveform.and.mic")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if speechManager.isListening {
+                    statusBadge(
+                        text: speechManager.isUsingOnDeviceModel ? "離線收音中" : "收音中",
+                        color: .pink
+                    )
+                }
+            }
+
+            AdaptiveGlassGroup(spacing: 10) {
+                VStack(spacing: 10) {
+                    pipActionButton(stepPrefix: "1.")
+
+                    Button {
+                        ipcListener.setScreenModeActive(false)
+                        speechManager.toggleListening(
+                            localeIdentifier: effectiveVoiceLanguage.speechLocaleIdentifier
+                        ) { recognizedText in
+                            ipcListener.submitVoiceText(recognizedText)
+                        }
+                    } label: {
+                        HStack(spacing: 11) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.white.opacity(0.22))
+                                    .frame(width: 42, height: 42)
+                                    .scaleEffect(speechManager.isListening ? (1.0 + CGFloat(speechManager.audioLevel) * 0.25) : 1.0)
+                                    .animation(.easeOut(duration: 0.12), value: speechManager.audioLevel)
+
+                                Image(systemName: speechManager.isListening ? "stop.fill" : "mic.fill")
+                                    .font(.title3.weight(.bold))
+                                    .foregroundStyle(.white)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(speechManager.isListening ? "2. 停止聽語音" : "2. 開始聽語音")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(speechManager.isListening
+                                    ? speechManager.statusMessage
+                                    : "直接翻譯周圍的對話、影片或遊戲聲音")
+                                    .font(.caption2)
+                                    .opacity(0.92)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 2)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(12)
+                        .interactiveLiquidGlassRect(
+                            cornerRadius: 20,
+                            tint: speechManager.isListening ? .pink : .purple
                         )
                     }
+                    .buttonStyle(.plain)
                 }
-
-                AdaptiveGlassGroup(spacing: 12) {
-                    VStack(spacing: 12) {
-                        pipActionButton(stepPrefix: "1.")
-
-                        // Step 2: Big Interactive Liquid Glass Microphone Button + Live Waveform
-                        Button {
-                            ipcListener.setScreenModeActive(false)
-                            speechManager.toggleListening(
-                                localeIdentifier: effectiveVoiceLanguage.speechLocaleIdentifier
-                            ) { recognizedText in
-                                ipcListener.submitVoiceText(recognizedText)
-                            }
-                        } label: {
-                            HStack(spacing: 14) {
-                                ZStack {
-                                    Circle()
-                                        .fill(Color.white.opacity(0.22))
-                                        .frame(width: 50, height: 50)
-                                        .scaleEffect(speechManager.isListening ? (1.0 + CGFloat(speechManager.audioLevel) * 0.25) : 1.0)
-                                        .animation(.easeOut(duration: 0.12), value: speechManager.audioLevel)
-
-                                    Image(systemName: speechManager.isListening ? "stop.fill" : "mic.fill")
-                                        .font(.title2.weight(.bold))
-                                        .foregroundStyle(.white)
-                                }
-
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(speechManager.isListening ? "2. 停止語音收音翻譯" : "2. 開始語音收音翻譯")
-                                        .font(.body.weight(.semibold))
-                                    Text(speechManager.isListening
-                                        ? speechManager.statusMessage
-                                        : "收錄周圍外語或對話，即時離線轉文字並推送至 PiP")
-                                        .font(.caption)
-                                        .opacity(0.92)
-                                }
-                                Spacer(minLength: 4)
-                            }
-                            .foregroundStyle(.white)
-                            .padding(16)
-                            .interactiveLiquidGlassRect(
-                                cornerRadius: 24,
-                                tint: speechManager.isListening ? .pink : .purple
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                // Live audio waveform visualizer
-                VoiceWaveformBar(
-                    level: speechManager.audioLevel,
-                    isActive: speechManager.isListening
-                )
-                .frame(height: 36)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .frostedWell(cornerRadius: 18)
-
-                // Voice silence commit cadence pills (Liquid Glass Capsules)
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("停頓斷句靈敏度")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(String(format: "停頓 %.1f 秒送出", speechManager.silenceCommitSeconds))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-
-                    AdaptiveGlassGroup(spacing: 8) {
-                        HStack(spacing: 8) {
-                            voiceCadenceChip(title: "極速 0.6s", value: 0.6)
-                            voiceCadenceChip(title: "標準 0.9s", value: 0.9)
-                            voiceCadenceChip(title: "長句 1.5s", value: 1.5)
-                        }
-                    }
-                }
-
-                if let voiceError = speechManager.errorMessage {
-                    Text(voiceError)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-
-                Text("提示：先啟動「1. 子母畫面 (PiP)」再點「2. 開始語音收音翻譯」，切到其他 App 或看電腦／電視影片時，手機會在背景持續收音並將譯文即時顯示於懸浮窗。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
-            .frostedCard(cornerRadius: 28)
+
+            // Live audio waveform visualizer
+            VoiceWaveformBar(
+                level: speechManager.audioLevel,
+                isActive: speechManager.isListening
+            )
+            .frame(height: 30)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frostedWell(cornerRadius: 16)
+
+            // Plain silence cadence selector
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("講完停多久翻一次")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(String(format: "%.1f 秒", speechManager.silenceCommitSeconds))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                AdaptiveGlassGroup(spacing: 6) {
+                    HStack(spacing: 6) {
+                        voiceCadenceChip(title: "快 0.6秒", value: 0.6)
+                        voiceCadenceChip(title: "剛好 0.9秒", value: 0.9)
+                        voiceCadenceChip(title: "慢 1.5秒", value: 1.5)
+                    }
+                }
+            }
+
+            if let voiceError = speechManager.errorMessage {
+                Text(voiceError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            Text("小提醒：先開懸浮小窗再點開始聽語音，切去別的 App 也能繼續在背景收音翻譯。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .frostedCard(cornerRadius: 24)
     }
 
-    // MARK: - Shared PiP Action Button (Native Liquid Glass)
+    // MARK: - Shared Step 1 Floating Window Action Button
 
     private func pipActionButton(stepPrefix: String) -> some View {
         Button {
@@ -570,29 +638,30 @@ struct ContentView: View {
             ipcListener.startListenerIfNeeded()
             pipManager.togglePiP()
         } label: {
-            HStack(spacing: 14) {
+            HStack(spacing: 11) {
                 Image(systemName: pipManager.isPiPActive ? "pip.exit" : "pip.enter")
-                    .font(.title2.weight(.semibold))
-                    .frame(width: 46, height: 46)
+                    .font(.title3.weight(.semibold))
+                    .frame(width: 42, height: 42)
                     .background(Circle().fill(Color.white.opacity(0.22)))
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(pipManager.isPiPActive
-                        ? "\(stepPrefix) 關閉子母畫面 (PiP)"
-                        : "\(stepPrefix) 啟動子母畫面 (PiP)")
-                        .font(.body.weight(.semibold))
+                        ? "\(stepPrefix) 關閉懸浮小窗"
+                        : "\(stepPrefix) 開啟懸浮小窗")
+                        .font(.subheadline.weight(.semibold))
                     Text(pipManager.isPiPActive
-                        ? "懸浮字幕窗運作中，背景保活已啟動"
-                        : "先開啟懸浮字幕窗，切出 App 後仍能持續即時翻譯")
-                        .font(.caption)
+                        ? "小窗已開啟，用兩指捏合就能任意縮放"
+                        : "先開小窗，切到別的 App 才看得到翻譯")
+                        .font(.caption2)
                         .opacity(0.92)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
             }
             .foregroundStyle(.white)
-            .padding(16)
+            .padding(12)
             .interactiveLiquidGlassRect(
-                cornerRadius: 24,
+                cornerRadius: 20,
                 tint: pipManager.isPiPActive ? .orange : .blue
             )
         }
@@ -610,33 +679,33 @@ struct ContentView: View {
                 .font(.caption.weight(selected ? .semibold : .medium))
                 .foregroundStyle(selected ? .white : .primary)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 9)
-                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .padding(.horizontal, 8)
                 .interactiveLiquidGlassCapsule(tint: selected ? .purple : nil)
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - 4. Quick OCR Region Selector (Screen Mode Only)
+    // MARK: - 4. Quick Screen Area Selector (Screen Mode Only)
 
     private var quickROICard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("OCR 辨識區域", systemImage: "viewfinder")
-                    .font(.headline)
+                Label("只翻哪一塊畫面", systemImage: "viewfinder")
+                    .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(String(format: "每 %.1fs 抽幀", translationController.ocrSettings.captureInterval))
-                    .font(.caption)
+                Text(String(format: "每 %.1f 秒讀一次", translationController.ocrSettings.captureInterval))
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                AdaptiveGlassGroup(spacing: 8) {
-                    HStack(spacing: 8) {
+                AdaptiveGlassGroup(spacing: 6) {
+                    HStack(spacing: 6) {
                         ForEach(OCRROIPreset.allCases) { preset in
                             let selected = translationController.ocrSettings.roiPreset == preset
                             Button {
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
                                     var updated = translationController.ocrSettings
                                     updated.roiPreset = preset
                                     translationController.ocrSettings = updated
@@ -646,10 +715,10 @@ struct ContentView: View {
                                 }
                             } label: {
                                 Text(preset.displayName)
-                                    .font(.subheadline.weight(selected ? .semibold : .medium))
+                                    .font(.caption.weight(selected ? .semibold : .medium))
                                     .foregroundStyle(selected ? .white : .primary)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 9)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
                                     .interactiveLiquidGlassCapsule(tint: selected ? .blue : nil)
                                     .adaptiveGlassID(preset.id, in: roiGlassNamespace)
                             }
@@ -660,26 +729,21 @@ struct ContentView: View {
                 }
             }
 
-            Text("建議將 PiP 懸浮窗拖到辨識區域之外（例如選「下方字幕區」時把小窗放螢幕上方），辨識最乾淨且不遮擋原文。")
-                .font(.caption)
+            Text("把小窗移到不會擋住字幕的地方，翻譯會更準。")
+                .font(.caption2)
                 .foregroundStyle(.secondary)
         }
-        .frostedCard(cornerRadius: 28)
+        .frostedCard(cornerRadius: 24)
     }
 
     // MARK: - 5. Live Output & Quick Test Card
 
     private var liveOutputCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label(activeMode == .voice ? "即時語音與譯文" : "即時辨識與測試", systemImage: "text.bubble")
-                    .font(.headline)
+                Label("翻譯結果", systemImage: "text.bubble")
+                    .font(.subheadline.weight(.semibold))
                 Spacer()
-                if translationController.lastLatencyMs > 0 {
-                    Text("\(translationController.lastLatencyMs) ms")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
                 if !currentOriginalPreview.isEmpty || !translationController.latestTranslatedText.isEmpty {
                     Button {
                         ipcListener.clearLatestOCR()
@@ -689,56 +753,56 @@ struct ContentView: View {
                         Text("清空")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
                             .interactiveLiquidGlassCapsule()
                     }
                     .buttonStyle(.plain)
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(activeMode == .voice ? "語音即時逐字稿" : "原文 (OCR)")
-                    .font(.caption.weight(.semibold))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(activeMode == .voice ? "聽到的內容" : "讀到的原文")
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                 ScrollView {
                     Text(currentOriginalPreview.isEmpty
-                        ? (activeMode == .voice ? "尚未偵測到語音內容" : "尚未收到螢幕文字")
+                        ? "還沒有內容"
                         : currentOriginalPreview)
-                        .font(.subheadline)
+                        .font(.footnote)
                         .foregroundStyle(currentOriginalPreview.isEmpty ? .tertiary : .primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(minHeight: 36, maxHeight: 106)
-                .padding(12)
-                .frostedWell(cornerRadius: 20)
+                .frame(minHeight: 30, maxHeight: 88)
+                .padding(10)
+                .frostedWell(cornerRadius: 16)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("離線譯文")
-                    .font(.caption.weight(.semibold))
+            VStack(alignment: .leading, spacing: 4) {
+                Text("翻出來的結果")
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                 ScrollView {
                     Text(translationController.latestTranslatedText.isEmpty
-                        ? "等待翻譯結果..."
+                        ? "翻譯會顯示在這裡"
                         : translationController.latestTranslatedText)
-                        .font(.body.weight(.medium))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(translationController.latestTranslatedText.isEmpty ? .tertiary : .primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(minHeight: 36, maxHeight: 106)
-                .padding(12)
-                .frostedWell(cornerRadius: 20)
+                .frame(minHeight: 30, maxHeight: 88)
+                .padding(10)
+                .frostedWell(cornerRadius: 16)
             }
 
-            // Local simulation test bar (Liquid Glass Capsule input & button)
+            // Quick test bar
             AdaptiveGlassGroup(spacing: 8) {
                 HStack(spacing: 8) {
-                    TextField("輸入測試句子或留空用範例句", text: $customTestInput)
-                        .font(.subheadline)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .frostedWell(cornerRadius: 20)
+                    TextField("打一句試翻（留空用範例）", text: $customTestInput)
+                        .font(.footnote)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .frostedWell(cornerRadius: 16)
 
                     Button {
                         let sample = customTestInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -751,22 +815,22 @@ struct ContentView: View {
                                 ProgressView()
                                     .tint(.white)
                                     .controlSize(.small)
-                                    .frame(width: 64)
+                                    .frame(width: 44)
                             } else {
-                                Text("測試翻譯")
-                                    .font(.subheadline.weight(.semibold))
+                                Text("試翻")
+                                    .font(.footnote.weight(.semibold))
                                     .foregroundStyle(.white)
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
                         .interactiveLiquidGlassCapsule(tint: activeMode.accentColor)
                     }
                     .buttonStyle(.plain)
                 }
             }
         }
-        .frostedCard(cornerRadius: 28)
+        .frostedCard(cornerRadius: 24)
     }
 
     private var currentOriginalPreview: String {
@@ -779,10 +843,10 @@ struct ContentView: View {
     // MARK: - 6. History Card
 
     private var historyCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("最近翻譯紀錄", systemImage: "clock.arrow.circlepath")
-                    .font(.headline)
+                Label("剛剛翻過的（點一下可複製）", systemImage: "clock.arrow.circlepath")
+                    .font(.subheadline.weight(.semibold))
                 Spacer()
                 Button {
                     translationController.clearHistory()
@@ -790,15 +854,15 @@ struct ContentView: View {
                     Text("清除")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
                         .interactiveLiquidGlassCapsule()
                 }
                 .buttonStyle(.plain)
             }
 
-            AdaptiveGlassGroup(spacing: 10) {
-                VStack(spacing: 10) {
+            AdaptiveGlassGroup(spacing: 8) {
+                VStack(spacing: 8) {
                     ForEach(translationController.history.prefix(8)) { record in
                         Button {
                             UIPasteboard.general.string = record.translatedText
@@ -810,10 +874,10 @@ struct ContentView: View {
                                 }
                             }
                         } label: {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 HStack {
                                     Text(record.originalText)
-                                        .font(.caption)
+                                        .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(2)
                                     Spacer()
@@ -824,64 +888,65 @@ struct ContentView: View {
                                     }
                                 }
                                 Text(record.translatedText)
-                                    .font(.subheadline.weight(.medium))
+                                    .font(.footnote.weight(.medium))
                                     .foregroundStyle(.primary)
                                     .multilineTextAlignment(.leading)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(13)
-                            .interactiveLiquidGlassRect(cornerRadius: 20)
+                            .padding(11)
+                            .interactiveLiquidGlassRect(cornerRadius: 16)
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
         }
-        .frostedCard(cornerRadius: 28)
+        .frostedCard(cornerRadius: 24)
     }
 
     // MARK: - UI Helpers
 
     private func languageButtonLabel(title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.caption2.weight(.medium))
+                .font(.caption2)
                 .foregroundStyle(.secondary)
             HStack(spacing: 4) {
                 Text(value)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.footnote.weight(.semibold))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2)
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary)
             }
         }
         .foregroundStyle(.primary)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
         .frame(maxWidth: .infinity)
     }
 
     private func statusBadge(text: String, color: Color) -> some View {
         Text(text)
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
             .background(Capsule().fill(color.opacity(0.18)))
             .overlay(Capsule().strokeBorder(color.opacity(0.35), lineWidth: 0.8))
             .foregroundStyle(color)
     }
 
     private func telemetryPill(icon: String, text: String, tint: Color) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             Image(systemName: icon)
             Text(text)
         }
         .font(.caption2.weight(.semibold))
         .foregroundStyle(tint)
-        .padding(.horizontal, 11)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
         .background(Capsule().fill(tint.opacity(0.14)))
         .overlay(Capsule().strokeBorder(tint.opacity(0.28), lineWidth: 0.8))
     }
@@ -918,11 +983,11 @@ private struct VoiceWaveformBar: View {
     ]
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             ForEach(0..<multipliers.count, id: \.self) { index in
                 let dynamicHeight = isActive
-                    ? max(6, CGFloat(level) * 32 * multipliers[index] + 5)
-                    : 6
+                    ? max(5, CGFloat(level) * 26 * multipliers[index] + 5)
+                    : 5
 
                 Capsule()
                     .fill(

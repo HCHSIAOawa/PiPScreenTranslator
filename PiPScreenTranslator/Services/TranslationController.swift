@@ -13,11 +13,11 @@ enum LanguagePackStatus: Equatable {
 
     var label: String {
         switch self {
-        case .checking: return "檢查離線語言包中..."
-        case .installed: return "離線語言包已安裝"
-        case .needsDownload: return "需要下載離線語言包"
-        case .unsupported: return "系統不支援此語言組合"
-        case .autoDetectMode: return "自動偵測模式（翻譯時依需要下載）"
+        case .checking: return "確認離線包中..."
+        case .installed: return "可離線翻譯"
+        case .needsDownload: return "需要下載離線包"
+        case .unsupported: return "暫不支援這個語言組合"
+        case .autoDetectMode: return "會自動判斷語言"
         }
     }
 }

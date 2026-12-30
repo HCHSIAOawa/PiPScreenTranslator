@@ -164,28 +164,36 @@ struct LanguageOption: Identifiable, Hashable, Sendable {
     }
 }
 
-/// Visual preset for the Picture-in-Picture subtitle canvas.
+/// Quick shape presets for the Picture-in-Picture floating window.
+/// Users can also freely resize to ANY continuous ratio via the drag handle or slider.
 enum PiPAspectPreset: String, CaseIterable, Identifiable, Sendable {
-    case wideSubtitle
-    case compactBar
+    case portraitCard
+    case squareCard
     case dialogueCard
+    case wideSubtitle
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .wideSubtitle: return "寬幅字幕條 (4:1)"
-        case .compactBar: return "標準橫幅 (3:1)"
-        case .dialogueCard: return "多行對話卡 (2:1)"
+        case .portraitCard: return "直卡"
+        case .squareCard: return "方塊"
+        case .dialogueCard: return "標準"
+        case .wideSubtitle: return "寬條"
         }
     }
 
-    var renderSize: CGSize {
+    var aspectRatio: Double {
         switch self {
-        case .wideSubtitle: return CGSize(width: 960, height: 240)
-        case .compactBar: return CGSize(width: 780, height: 260)
-        case .dialogueCard: return CGSize(width: 720, height: 360)
+        case .portraitCard: return 0.95
+        case .squareCard: return 1.35
+        case .dialogueCard: return 2.10
+        case .wideSubtitle: return 3.40
         }
+    }
+
+    static func nearest(to ratio: Double) -> PiPAspectPreset? {
+        allCases.first { abs($0.aspectRatio - ratio) < 0.14 }
     }
 }
 
@@ -201,7 +209,7 @@ enum PiPColorTheme: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .midnight: return "深灰護眼"
         case .pureBlack: return "純黑高對比"
-        case .cinemaAmber: return "電影暖黃字"
+        case .cinemaAmber: return "電影暖黃"
         }
     }
 
@@ -238,38 +246,69 @@ enum PiPColorTheme: String, CaseIterable, Identifiable, Sendable {
 
 /// User-customizable PiP rendering options persisted in standard UserDefaults.
 struct PiPStyleSettings: Equatable, Sendable {
-    var aspectPreset: PiPAspectPreset
+    static let minAspectRatio: Double = 0.85
+    static let maxAspectRatio: Double = 3.60
+
+    /// Continuous width-to-height ratio (0.85 = tall card, 1.35 = square-ish, 2.1 = balanced, 3.4 = wide bar).
+    var aspectRatio: Double
     var theme: PiPColorTheme
     var showBilingual: Bool
     var maxFontSize: Double
 
     static let `default` = PiPStyleSettings(
-        aspectPreset: .compactBar,
+        aspectRatio: PiPAspectPreset.dialogueCard.aspectRatio,
         theme: .midnight,
         showBilingual: false,
         maxFontSize: 34
     )
 
+    /// Crisp even-integer video frame dimensions computed from `aspectRatio`,
+    /// balancing sharpness and smooth live resizing in iOS Picture-in-Picture.
+    var effectiveRenderSize: CGSize {
+        let r = min(max(aspectRatio, Self.minAspectRatio), Self.maxAspectRatio)
+        let targetArea: Double = 280_000
+        let rawWidth = min(max(sqrt(targetArea * r), 460), 960)
+        let rawHeight = min(max(rawWidth / r, 220), 640)
+        let evenW = max(460, Int((rawWidth / 2.0).rounded()) * 2)
+        let evenH = max(220, Int((rawHeight / 2.0).rounded()) * 2)
+        return CGSize(width: evenW, height: evenH)
+    }
+
+    var matchedPreset: PiPAspectPreset? {
+        PiPAspectPreset.nearest(to: aspectRatio)
+    }
+
     private enum Keys {
-        static let aspectPreset = "pip_aspect_preset"
+        static let aspectRatio = "pip_custom_aspect_ratio"
+        static let legacyAspectPreset = "pip_aspect_preset"
         static let theme = "pip_color_theme"
         static let showBilingual = "pip_show_bilingual"
         static let maxFontSize = "pip_max_font_size"
     }
 
     static func load(from defaults: UserDefaults = .standard) -> PiPStyleSettings {
-        let aspect = defaults.string(forKey: Keys.aspectPreset)
-            .flatMap(PiPAspectPreset.init(rawValue:)) ?? Self.default.aspectPreset
+        let loadedRatio: Double
+        if defaults.object(forKey: Keys.aspectRatio) != nil {
+            let saved = defaults.double(forKey: Keys.aspectRatio)
+            loadedRatio = min(max(saved, Self.minAspectRatio), Self.maxAspectRatio)
+        } else if let legacy = defaults.string(forKey: Keys.legacyAspectPreset),
+                  let preset = PiPAspectPreset(rawValue: legacy)
+        {
+            loadedRatio = preset.aspectRatio
+        } else {
+            loadedRatio = Self.default.aspectRatio
+        }
+
         let theme = defaults.string(forKey: Keys.theme)
             .flatMap(PiPColorTheme.init(rawValue:)) ?? Self.default.theme
         let bilingual = defaults.object(forKey: Keys.showBilingual) != nil
             ? defaults.bool(forKey: Keys.showBilingual)
             : Self.default.showBilingual
         let font = defaults.double(forKey: Keys.maxFontSize)
-        let clampedFont = font >= 18 ? min(font, 52) : Self.default.maxFontSize
+        let clampedFont = font >= 18 ? min(font, 56) : Self.default.maxFontSize
 
         return PiPStyleSettings(
-            aspectPreset: aspect,
+            aspectRatio: loadedRatio,
             theme: theme,
             showBilingual: bilingual,
             maxFontSize: clampedFont
@@ -277,7 +316,7 @@ struct PiPStyleSettings: Equatable, Sendable {
     }
 
     func save(to defaults: UserDefaults = .standard) {
-        defaults.set(aspectPreset.rawValue, forKey: Keys.aspectPreset)
+        defaults.set(aspectRatio, forKey: Keys.aspectRatio)
         defaults.set(theme.rawValue, forKey: Keys.theme)
         defaults.set(showBilingual, forKey: Keys.showBilingual)
         defaults.set(maxFontSize, forKey: Keys.maxFontSize)

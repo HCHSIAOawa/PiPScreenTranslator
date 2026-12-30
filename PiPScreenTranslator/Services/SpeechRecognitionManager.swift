@@ -17,7 +17,7 @@ final class SpeechRecognitionManager: ObservableObject {
     @Published private(set) var liveTranscript: String = ""
     @Published private(set) var audioLevel: Float = 0.0
     @Published private(set) var isUsingOnDeviceModel: Bool = false
-    @Published private(set) var statusMessage: String = "準備就緒，點擊開始語音翻譯"
+    @Published private(set) var statusMessage: String = "點一下就能開始聽語音翻譯"
     @Published private(set) var errorMessage: String?
 
     @Published var preferOnDeviceOnly: Bool {
@@ -74,7 +74,7 @@ final class SpeechRecognitionManager: ObservableObject {
                 guard let self else { return }
                 if type == .began, self.isListening {
                     self.stopListening()
-                    self.statusMessage = "音訊被系統中斷，已自動暫停收音"
+                    self.statusMessage = "有來電或其他音訊插播，已先暫停收音"
                 }
             }
         }
@@ -114,24 +114,24 @@ final class SpeechRecognitionManager: ObservableObject {
         // 1. Request Speech Recognition permission
         let speechStatus = await requestSpeechAuthorization()
         guard speechStatus == .authorized else {
-            errorMessage = "尚未取得語音辨識權限，請到 iOS「設定 → 隱私權與安全性 → 語音辨識」開啟。"
-            statusMessage = "缺少語音辨識權限"
+            errorMessage = "請先到手機「設定 → 隱私權與安全性 → 語音辨識」允許權限。"
+            statusMessage = "需要語音辨識權限"
             return
         }
 
         // 2. Request Microphone permission
         let micGranted = await AVAudioApplication.requestRecordPermission()
         guard micGranted else {
-            errorMessage = "尚未取得麥克風權限，請到 iOS「設定 → 隱私權與安全性 → 麥克風」開啟。"
-            statusMessage = "缺少麥克風權限"
+            errorMessage = "請先到手機「設定 → 隱私權與安全性 → 麥克風」允許使用麥克風。"
+            statusMessage = "需要麥克風權限"
             return
         }
 
         // 3. Configure recognizer for requested language
         let locale = Locale(identifier: localeIdentifier)
         guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
-            errorMessage = "目前無法使用此語言（\(localeIdentifier)）的系統語音辨識，請確認 iOS 聽寫功能已開啟。"
-            statusMessage = "語音辨識器不可用"
+            errorMessage = "目前無法辨識這個語言，請確認手機「設定 → 一般 → 鍵盤 → 啟用聽寫」已開啟。"
+            statusMessage = "目前無法收音"
             return
         }
         speechRecognizer = recognizer
@@ -141,11 +141,11 @@ final class SpeechRecognitionManager: ObservableObject {
             try beginAudioCaptureAndRecognition(using: recognizer)
             isListening = true
             statusMessage = isUsingOnDeviceModel
-                ? "離線語音辨識中（\(localeIdentifier)）"
-                : "語音辨識中（\(localeIdentifier)）"
+                ? "正在離線聽語音..."
+                : "正在聽語音..."
         } catch {
             stopListening()
-            errorMessage = "啟動麥克風收音失敗：\(error.localizedDescription)"
+            errorMessage = "麥克風啟動失敗：\(error.localizedDescription)"
             statusMessage = "啟動失敗"
         }
     }
@@ -180,7 +180,7 @@ final class SpeechRecognitionManager: ObservableObject {
         isListening = false
         audioLevel = 0.0
         lastSubmittedText = ""
-        statusMessage = "已停止語音辨識"
+        statusMessage = "已停止收音"
 
         // Restore playback-only PiP session so microphone indicator turns off immediately
         try? AudioSessionCoordinator.setMicrophoneActive(false)

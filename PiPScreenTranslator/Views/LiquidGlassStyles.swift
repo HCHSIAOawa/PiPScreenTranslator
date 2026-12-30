@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Active input mode separating Screen OCR and Voice Speech Recognition cleanly.
+/// Active input mode separating Screen Translation and Voice Translation cleanly.
 enum TranslationInputMode: String, CaseIterable, Identifiable, Sendable {
     case screen
     case voice
@@ -9,8 +9,8 @@ enum TranslationInputMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .screen: return "螢幕辨識"
-        case .voice: return "語音辨識"
+        case .screen: return "螢幕翻譯"
+        case .voice: return "語音翻譯"
         }
     }
 
@@ -29,74 +29,77 @@ enum TranslationInputMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Ambient Chromatic Backdrop (Gives Liquid Glass & Frosted Glass rich light to refract)
+// MARK: - Ambient Chromatic Backdrop (Strictly Bounded to Screen — Never Expands Layout Width)
 
 struct LiquidGlassBackdrop: View {
     let mode: TranslationInputMode
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ZStack {
-            (colorScheme == .dark
-                ? Color(red: 0.05, green: 0.06, blue: 0.11)
-                : Color(red: 0.92, green: 0.95, blue: 0.99))
-            .ignoresSafeArea()
+        // Using GeometryReader ensures the backdrop's proposed size NEVER grows wider
+        // than the actual iPhone screen, preventing horizontal clipping on all iPhone sizes.
+        GeometryReader { geo in
+            ZStack {
+                (colorScheme == .dark
+                    ? Color(red: 0.05, green: 0.06, blue: 0.11)
+                    : Color(red: 0.92, green: 0.95, blue: 0.99))
 
-            // Top-left luminous orb
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            (mode == .screen ? Color.blue : Color.purple)
-                                .opacity(colorScheme == .dark ? 0.42 : 0.28),
-                            Color.clear
-                        ],
-                        center: .center,
-                        startRadius: 20,
-                        endRadius: 240
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                (mode == .screen ? Color.blue : Color.purple)
+                                    .opacity(colorScheme == .dark ? 0.42 : 0.28),
+                                Color.clear
+                            ],
+                            center: .center,
+                            startRadius: 16,
+                            endRadius: geo.size.width * 0.58
+                        )
                     )
-                )
-                .frame(width: 440, height: 440)
-                .offset(x: -140, y: -260)
-                .blur(radius: 30)
+                    .frame(width: geo.size.width * 1.1, height: geo.size.width * 1.1)
+                    .position(x: geo.size.width * 0.15, y: geo.size.height * 0.12)
+                    .blur(radius: 26)
 
-            // Bottom-right luminous orb
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            (mode == .screen ? Color.cyan : Color.pink)
-                                .opacity(colorScheme == .dark ? 0.34 : 0.24),
-                            Color.clear
-                        ],
-                        center: .center,
-                        startRadius: 10,
-                        endRadius: 240
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                (mode == .screen ? Color.cyan : Color.pink)
+                                    .opacity(colorScheme == .dark ? 0.34 : 0.24),
+                                Color.clear
+                            ],
+                            center: .center,
+                            startRadius: 10,
+                            endRadius: geo.size.width * 0.55
+                        )
                     )
-                )
-                .frame(width: 420, height: 420)
-                .offset(x: 150, y: 260)
-                .blur(radius: 36)
+                    .frame(width: geo.size.width * 1.0, height: geo.size.width * 1.0)
+                    .position(x: geo.size.width * 0.88, y: geo.size.height * 0.78)
+                    .blur(radius: 30)
 
-            // Mid-screen soft glow
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            (mode == .screen ? Color.indigo : Color.teal)
-                                .opacity(colorScheme == .dark ? 0.26 : 0.18),
-                            Color.clear
-                        ],
-                        center: .center,
-                        startRadius: 10,
-                        endRadius: 200
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                (mode == .screen ? Color.indigo : Color.teal)
+                                    .opacity(colorScheme == .dark ? 0.24 : 0.16),
+                                Color.clear
+                            ],
+                            center: .center,
+                            startRadius: 10,
+                            endRadius: geo.size.width * 0.45
+                        )
                     )
-                )
-                .frame(width: 340, height: 340)
-                .offset(x: 90, y: -40)
-                .blur(radius: 28)
+                    .frame(width: geo.size.width * 0.85, height: geo.size.width * 0.85)
+                    .position(x: geo.size.width * 0.76, y: geo.size.height * 0.38)
+                    .blur(radius: 24)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
-        .animation(.easeInOut(duration: 0.55), value: mode)
+        .ignoresSafeArea()
+        .animation(.easeInOut(duration: 0.5), value: mode)
         .allowsHitTesting(false)
     }
 }
@@ -109,7 +112,7 @@ struct AdaptiveGlassGroup<Content: View>: View {
     let spacing: CGFloat
     @ViewBuilder let content: () -> Content
 
-    init(spacing: CGFloat = 12, @ViewBuilder content: @escaping () -> Content) {
+    init(spacing: CGFloat = 10, @ViewBuilder content: @escaping () -> Content) {
         self.spacing = spacing
         self.content = content
     }
@@ -132,11 +135,11 @@ struct AdaptiveGlassGroup<Content: View>: View {
 // MARK: - Reusable Liquid Glass & Frosted Glass View Modifiers
 
 extension View {
-    /// Applies a frosted-glass content card surface (`.ultraThinMaterial`) with generous
+    /// Applies a compact frosted-glass content card surface (`.ultraThinMaterial`) with generous
     /// continuous rounded corners and subtle specular highlight borders.
-    func frostedCard(cornerRadius: CGFloat = 28) -> some View {
+    func frostedCard(cornerRadius: CGFloat = 24) -> some View {
         self
-            .padding(18)
+            .padding(14)
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(.ultraThinMaterial)
@@ -145,9 +148,9 @@ extension View {
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        Color.white.opacity(0.45),
-                                        Color.white.opacity(0.10),
-                                        Color.white.opacity(0.22)
+                                        Color.white.opacity(0.42),
+                                        Color.white.opacity(0.08),
+                                        Color.white.opacity(0.20)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
@@ -155,12 +158,12 @@ extension View {
                                 lineWidth: 1
                             )
                     )
-                    .shadow(color: Color.black.opacity(0.10), radius: 16, x: 0, y: 8)
+                    .shadow(color: Color.black.opacity(0.10), radius: 14, x: 0, y: 6)
             }
     }
 
-    /// Applies a soft frosted inner well (e.g. OCR & translation transcript boxes).
-    func frostedWell(cornerRadius: CGFloat = 20) -> some View {
+    /// Applies a soft frosted inner well (e.g. transcript boxes and resize slider tray).
+    func frostedWell(cornerRadius: CGFloat = 18) -> some View {
         self
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)

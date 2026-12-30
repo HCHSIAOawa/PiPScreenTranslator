@@ -10,8 +10,8 @@ public enum OCRRecognitionMode: String, CaseIterable, Identifiable, Codable, Sen
 
     public var displayName: String {
         switch self {
-        case .fast: return "高速模式 (省電低延遲)"
-        case .accurate: return "精準模式 (適合複雜字體)"
+        case .fast: return "快速省電（推薦）"
+        case .accurate: return "高精準（字體複雜時用）"
         }
     }
 }
@@ -29,12 +29,12 @@ public enum OCRROIPreset: String, CaseIterable, Identifiable, Codable, Sendable 
 
     public var displayName: String {
         switch self {
-        case .fullScreen: return "全畫面 (排除狀態列)"
-        case .bottomSubtitles: return "下方字幕區"
-        case .lowerHalf: return "下半部畫面"
-        case .centerDialogue: return "中央對話框"
+        case .fullScreen: return "整個畫面"
+        case .bottomSubtitles: return "下方字幕"
+        case .lowerHalf: return "下半畫面"
+        case .centerDialogue: return "中間對話"
         case .topBanner: return "上方區域"
-        case .custom: return "自訂範圍"
+        case .custom: return "自己框選"
         }
     }
 
